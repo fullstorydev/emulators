@@ -123,7 +123,7 @@ func (g *GcsEmu) Handler(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case "DELETE":
 		g.handleGcsDelete(ctx, w, bucket, object, conds)
-	case "GET":
+	case "GET", "HEAD":
 		if bucket == "" {
 			// this is a list buckets request
 			g.handleGcsListBuckets(ctx, baseUrl, w, r.URL.Query())
