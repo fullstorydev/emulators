@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
-	"strconv"
 )
 
 // BatchHandler handles emulated GCS http requests for "storage.googleapis.com/batch/storage/v1".
@@ -88,16 +87,7 @@ func (g *GcsEmu) BatchHandler(w http.ResponseWriter, r *http.Request) {
 		rw := httptest.NewRecorder()
 		g.Handler(rw, req)
 		rsp := rw.Result()
-		if req.Method == http.MethodHead {
-			// Response.Write omits the body for HEAD; keep the length the handler declared.
-			rsp.Request = req
-			rsp.ContentLength = -1
-			if cl, err := strconv.ParseInt(rsp.Header.Get("Content-Length"), 10, 64); err == nil {
-				rsp.ContentLength = cl
-			}
-		} else {
-			rsp.ContentLength = int64(rw.Body.Len())
-		}
+		rsp.ContentLength = int64(rw.Body.Len())
 
 		partHeaders := textproto.MIMEHeader{}
 		partHeaders.Set("Content-Type", "application/http")
