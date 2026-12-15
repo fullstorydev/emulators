@@ -73,11 +73,8 @@ func (g *GcsEmu) BatchHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "multipart/mixed; boundary="+mw.Boundary())
 	w.WriteHeader(http.StatusOK)
 
-	// HEAD sub-requests have no meaningful batched response; acknowledge and stop.
-	for _, req := range reqs {
-		if req.Method == http.MethodHead {
-			return
-		}
+	if r.Method == http.MethodHead {
+		return
 	}
 
 	// run each request
