@@ -73,6 +73,10 @@ func (g *GcsEmu) BatchHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "multipart/mixed; boundary="+mw.Boundary())
 	w.WriteHeader(http.StatusOK)
 
+	if r.Method == http.MethodHead {
+		return
+	}
+
 	// run each request
 	for i := range reqs {
 		req, contentId := reqs[i], contentIds[i]
@@ -80,7 +84,14 @@ func (g *GcsEmu) BatchHandler(w http.ResponseWriter, r *http.Request) {
 		rw := httptest.NewRecorder()
 		g.Handler(rw, req)
 		rsp := rw.Result()
-		rsp.ContentLength = int64(rw.Body.Len())
+		rsp.Request = req
+		if req.Method == http.MethodHead {
+			// Like GCS, send neither a body nor a Content-Length for HEAD parts.
+			rsp.Body = http.NoBody
+			rsp.ContentLength = 0
+		} else {
+			rsp.ContentLength = int64(rw.Body.Len())
+		}
 
 		partHeaders := textproto.MIMEHeader{}
 		partHeaders.Set("Content-Type", "application/http")

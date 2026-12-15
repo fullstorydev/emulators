@@ -25,6 +25,7 @@ func testRawHttp(t *testing.T, bh BucketHandle, httpClient *http.Client, url str
 	const name2 = "gscemu-test4.txt"
 	const delName = "gscemu-test-deletion.txt"    // used for successful deletion
 	const delName2 = "gscemu-test-deletion-2.txt" // used for not found deletion
+	const missingName = "gscemu-test-missing.txt" // used for not found HEAD
 
 	expectMetaGen := int64(1)
 	tcs := []struct {
@@ -194,6 +195,65 @@ func testRawHttp(t *testing.T, bh BucketHandle, httpClient *http.Client, url str
 				assert.Equal(t, v1, string(body))
 			},
 		},
+		{
+			name: "rawHeadMeta",
+			makeRequest: func(t *testing.T) *http.Request {
+				u := fmt.Sprintf("%s/storage/v1/b/%s/o/%s", url, bh.Name, name)
+				t.Log(u)
+				req, err := http.NewRequest("HEAD", u, nil)
+				assert.NilError(t, err)
+				return req
+			},
+			checkResponse: func(t *testing.T, rsp *http.Response) {
+				body, err := io.ReadAll(rsp.Body)
+				assert.NilError(t, err)
+				assert.Equal(t, http.StatusOK, rsp.StatusCode)
+				assert.Equal(t, 0, len(body), "HEAD response must not have a body")
+			},
+		},
+		{
+			name: "rawHeadMeta-ObjectNotFound",
+			makeRequest: func(t *testing.T) *http.Request {
+				u := fmt.Sprintf("%s/storage/v1/b/%s/o/%s", url, bh.Name, missingName)
+				t.Log(u)
+				req, err := http.NewRequest("HEAD", u, nil)
+				assert.NilError(t, err)
+				return req
+			},
+			checkResponse: func(t *testing.T, rsp *http.Response) {
+				assert.Equal(t, http.StatusNotFound, rsp.StatusCode)
+			},
+		},
+		{
+			name: "rawHeadMeta-BucketNotFound",
+			makeRequest: func(t *testing.T) *http.Request {
+				u := fmt.Sprintf("%s/storage/v1/b/%s/o/%s", url, invalidBucketName, name)
+				t.Log(u)
+				req, err := http.NewRequest("HEAD", u, nil)
+				assert.NilError(t, err)
+				return req
+			},
+			checkResponse: func(t *testing.T, rsp *http.Response) {
+				assert.Equal(t, http.StatusNotFound, rsp.StatusCode)
+			},
+		},
+		{
+			name: "rawHeadObject",
+			makeRequest: func(t *testing.T) *http.Request {
+				u := fmt.Sprintf("%s/download/storage/v1/b/%s/o/%s?alt=media", url, bh.Name, name)
+				t.Log(u)
+				req, err := http.NewRequest("HEAD", u, nil)
+				assert.NilError(t, err)
+				return req
+			},
+			checkResponse: func(t *testing.T, rsp *http.Response) {
+				body, err := io.ReadAll(rsp.Body)
+				assert.NilError(t, err)
+				assert.Equal(t, http.StatusOK, rsp.StatusCode)
+				assert.Equal(t, 0, len(body), "HEAD response must not have a body")
+				assert.Equal(t, int64(len(v1)), rsp.ContentLength)
+			},
+		},
 	}
 
 	ctx := context.Background()
@@ -205,6 +265,9 @@ func testRawHttp(t *testing.T, bh BucketHandle, httpClient *http.Client, url str
 
 	// Make sure object 2 is not there.
 	_ = bh.Object(name2).Delete(ctx)
+
+	// Make sure the object used for not found HEAD is not there.
+	_ = bh.Object(missingName).Delete(ctx)
 
 	// batch setup
 	// Create the object for successful deletion.

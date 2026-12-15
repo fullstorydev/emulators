@@ -123,7 +123,7 @@ func (g *GcsEmu) Handler(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case "DELETE":
 		g.handleGcsDelete(ctx, w, bucket, object, conds)
-	case "GET":
+	case "GET", "HEAD":
 		if bucket == "" {
 			// this is a list buckets request
 			g.handleGcsListBuckets(ctx, baseUrl, w, r.URL.Query())
@@ -137,7 +137,7 @@ func (g *GcsEmu) Handler(w http.ResponseWriter, r *http.Request) {
 		} else {
 			alt := r.URL.Query().Get("alt")
 			if alt == "media" || (p.IsPublic && alt == "") {
-				g.handleGcsMediaRequest(baseUrl, w, r.Header.Get("Accept-Encoding"), r.Header.Get("Range"), bucket, object)
+				g.handleGcsMediaRequest(baseUrl, w, r.Method == "HEAD", r.Header.Get("Accept-Encoding"), r.Header.Get("Range"), bucket, object)
 			} else if alt == "json" || (!p.IsPublic && alt == "") {
 				g.handleGcsMetadataRequest(baseUrl, w, bucket, object)
 			} else {
@@ -309,7 +309,7 @@ func (g *GcsEmu) handleGcsDelete(ctx context.Context, w http.ResponseWriter, buc
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (g *GcsEmu) handleGcsMediaRequest(baseUrl HttpBaseUrl, w http.ResponseWriter, acceptEncoding, rangeHeader, bucket, filename string) {
+func (g *GcsEmu) handleGcsMediaRequest(baseUrl HttpBaseUrl, w http.ResponseWriter, headOnly bool, acceptEncoding, rangeHeader, bucket, filename string) {
 	obj, contents, err := g.store.Get(baseUrl, bucket, filename)
 	if err != nil {
 		g.gapiError(w, http.StatusInternalServerError, fmt.Sprintf("failed to check existence of %s/%s: %s", bucket, filename, err))
@@ -336,6 +336,10 @@ func (g *GcsEmu) handleGcsMediaRequest(baseUrl HttpBaseUrl, w http.ResponseWrite
 		} else {
 			// Transcoding: decompress on behalf of the client. Range headers
 			// are silently ignored when transcoding occurs.
+			if headOnly {
+				// Skip the gunzip; Content-Length is optional on HEAD.
+				return
+			}
 			buf := bytes.NewBuffer(contents)
 			gzipReader, err := gzip.NewReader(buf)
 			if err != nil {
@@ -363,6 +367,9 @@ func (g *GcsEmu) handleGcsMediaRequest(baseUrl HttpBaseUrl, w http.ResponseWrite
 		w.Header().Set("Content-Length", strconv.Itoa(len(sliced)))
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", lo, hi, len(contents)))
 		w.WriteHeader(http.StatusPartialContent)
+		if headOnly {
+			return
+		}
 		if _, err := w.Write(sliced); err != nil {
 			g.gapiError(w, http.StatusInternalServerError, fmt.Sprintf("failed to copy from %s/%s: %s", bucket, filename, err))
 		}
@@ -371,6 +378,9 @@ func (g *GcsEmu) handleGcsMediaRequest(baseUrl HttpBaseUrl, w http.ResponseWrite
 
 	// Just write the contents
 	w.Header().Set("Content-Length", strconv.Itoa(len(contents)))
+	if headOnly {
+		return
+	}
 	if _, err := w.Write(contents); err != nil {
 		g.gapiError(w, http.StatusInternalServerError, fmt.Sprintf("failed to copy from %s/%s: %s", bucket, filename, err))
 	}
