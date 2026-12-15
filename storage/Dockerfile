@@ -1,4 +1,4 @@
-FROM golang:1.23-alpine As builder
+FROM golang:1.27-alpine As builder
 MAINTAINER Fullstory Engineering
 
 # create non-privileged group and user
