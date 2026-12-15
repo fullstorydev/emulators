@@ -1,0 +1,203 @@
+# gcsemu: LevelDB metadata + blob store + working copy mirror (design)
+
+Status: design; nothing described here is implemented yet except `Store2` and `List`. Follow-up to the discussion on [fullstorydev/emulators#84](https://github.com/fullstorydev/emulators/pull/84).
+
+## Problem
+
+The file store keeps each object as two files, `<dir>/<bucket>/<name>` and `<name>.emumeta`. Readers take no lock, and `Add` writes both files in place with `os.WriteFile`. Under load, a reader can see a half-written body, or a body that doesn't match its metadata. #84 fixes the body with temp files and a rename. But no rename can move two files at once, so metadata and content can still disagree.
+
+Other limits of the current format:
+
+- Generation is the file's mtime. It changes if anything touches the file, and two writes in the same mtime tick get the same generation.
+- `a` and `a/b` can't both exist, because a path can't be both a file and a directory. Real GCS allows both. The same goes for names with a trailing `/` (folder placeholders), `.`, or `..`.
+- Listing walks the directory tree, with filesystem-specific `SkipDir` logic in `walk.go`, instead of reading a sorted index.
+
+## Design summary
+
+Each bucket is self-contained, with its own storage under `<dir>/.gcsemu/<bucket>/`:
+
+1. **Metadata in a LevelDB per bucket** is the source of truth. It records which objects exist, the metadata for each object, its generation, and its blob hash.
+2. **Blobs per bucket** hold object content, stored under its sha256. A blob is written to a temp file, renamed into place, and never changed again.
+3. **Mirror** is the working copy at the familiar `<dir>/<bucket>/<name>` paths. Each path is a symlink to the object's blob, derived from LevelDB and never read by the emulator.
+
+The existing `filestore` and `NewFileStore` are left alone. The new store is a separate implementation, `dbstore`, created with `NewDBStore(dir)`. It opens nothing at construction. A bucket's database is opened, and if needed imported from the legacy format, the first time a request touches that bucket. Open or import errors are logged and returned over HTTP as a 500. A bad bucket affects only requests to that bucket.
+
+A write stores the blob first, then commits one LevelDB put. Once that put commits, readers see the new object. A reader reads one LevelDB record and opens an immutable blob, so it can't see a partial write or a mismatched body and metadata.
+
+## On-disk layout
+
+```
+<dir>/
+  .gcsemu/
+    <bucket>/
+      db/                 LevelDB: objects only (metadata, source of truth)
+      migrated            marker file: legacy import finished
+      cleaned             marker file: legacy .emumeta files removed
+      blobs/ab/abcdef...  object content, sha256 hex, mode 0444
+      tmp/                in-progress blob writes; wiped when the bucket opens
+  <bucket>/               mirror: one dir per bucket (exists even when empty)
+    path/to/object  ->  ../../.gcsemu/<bucket>/blobs/ab/abcdef...   (relative symlink)
+```
+
+The internal directory can't collide with a bucket, because GCS bucket names must start with a letter or digit. Internal state can't live inside `<dir>/<bucket>/`, because any object name, including `.gcsemu/...`, is valid there. The mirror stays at the paths the old format used. Migration is then an in-place conversion, and existing scripts that `cat` or `ls` the store keep working (`grep -R` follows symlinks; `grep -r` does not).
+
+Blobs are per bucket so that GC and bucket deletion touch only one bucket's database and directory. The cost is that copying across buckets needs a second blob. `os.Link` makes that free on the same filesystem, with a plain copy as fallback.
+
+## LevelDB schema (per bucket)
+
+The database holds objects and nothing else. Everything about the bucket itself (its existence, creation time, migration state) lives on the filesystem. Bucket names can't contain `/`, and with one database per bucket, keys don't need a bucket prefix: the key is the object name.
+
+| Key | Value |
+|---|---|
+| `<name>` | JSON: scrubbed `storage.Object` (as `.emumeta` today), plus `blob` (sha256 hex), `size`, `generation`, `metageneration` |
+
+Values are JSON, so `ScrubMeta` / `InitScrubbedMeta` and the existing `.emumeta` encoding carry over unchanged. Listing a bucket is a LevelDB iterator over the prefix, starting after the page cursor. The byte order matches GCS's lexical order exactly. A format change would use a new database directory name (`db` becomes `db2`), so no version key is needed.
+
+The bucket's creation time is the mtime of `.gcsemu/<bucket>/`, and `updated` is the mtime of the mirror directory, as today.
+
+Generation is stored. It comes from `max(now.UnixNano(), prev.generation+1)`, so it stays strictly increasing per object and stays close to the mtime-based values clients have seen.
+
+The dependency is `github.com/syndtr/goleveldb`, which the bigtable module already uses. By default goleveldb keeps 500 files open per database, so the store sets `OpenFilesCacheCapacity` low (for example, 16). Otherwise a store with many buckets could run out of file descriptors.
+
+## Bucket handles and lazy open
+
+`dbstore` holds `map[string]*bucketHandle` behind a mutex. A `bucketHandle` wraps the bucket's `*leveldb.DB` and a `sync.RWMutex`:
+
+- **Open** (first access): if `.gcsemu/<bucket>/` doesn't exist and `<dir>/<bucket>/` doesn't either, the bucket doesn't exist and the request gets a 404. Otherwise open the database, creating it if needed, then run any outstanding migration steps (see Migration) before returning. Failures aren't cached, so the next request retries. Each failure is logged.
+- **Object operations** hold the handle's read lock for their duration.
+- **Bucket delete and `Close`** take the write lock, close the DB, and drop the handle from the map. In-flight operations finish first, and none run against a closed DB.
+
+`ListBuckets` and `GetBucketMeta` don't need to open databases. A bucket exists if `.gcsemu/<bucket>/` or a top-level `<dir>/<bucket>/` (a legacy bucket not yet imported) exists. `updated` comes from that directory's mtime, as it does today.
+
+`dbstore` gets a public `Close() error` that closes every open handle. `Server.Close` calls it when the store implements `io.Closer`. LevelDB holds a lock on its directory, so tests that reopen a directory need this. 
+
+## Operations
+
+**Write** (`finishUpload`, compose, copy):
+1. Hash the content and write it to `.gcsemu/<bucket>/tmp/<random>`. Rename it to `blobs/<hh>/<hash>`. If that blob already exists, skip the write and `Chtimes` the existing blob to now (see GC). This step runs **outside** the per-object lock, so slow writes don't block other writers.
+2. Take the per-object `TransientLockMap` lock and read the current record. Check preconditions, compute the generation, and `Put` the new record. That put is the commit point.
+3. Still holding the lock, update the mirror. Errors here are logged and never returned.
+
+**Read** (`Get`, media, range): read `<name>` and open the blob. If the open fails with ENOENT, GC removed the blob after the object was overwritten. In that case, retry from the LevelDB read a bounded number of times. A retry returns the newer object, which is valid GCS behavior. Reads take no per-object locks.
+
+**UpdateMeta**: same lock and read-modify-put as step 2, with the same blob and a bumped metageneration.
+
+**Delete**: under the lock, delete the record and remove the mirror symlink. Then prune empty mirror directories as `filestore.Delete` does today. The blob stays until GC.
+
+**Copy**: within a bucket, write a new record that points at the source's blob. Across buckets, first link the blob into the destination bucket's `blobs/` with `os.Link`, falling back to a copy.
+
+**Create bucket**: create `.gcsemu/<bucket>/`, open the DB, write both marker files (a new bucket has nothing to migrate), then create the mirror directory.
+
+**Delete bucket**: take the handle's write lock, close the DB, then `RemoveAll` both `.gcsemu/<bucket>` and the mirror directory.
+
+## Public methods for main
+
+Two new methods on `dbstore`, wired from `cmd/gcsemulator`:
+
+```go
+// Migrate opens every bucket, imports any still in the legacy format, strips
+// leftover .emumeta files, and repairs the mirror. Safe to run concurrently with
+// requests; errors for one bucket are logged and don't stop the others.
+func (fs *dbstore) Migrate(ctx context.Context) error
+
+// CollectGarbage deletes blobs that no object references, in every open bucket.
+func (fs *dbstore) CollectGarbage(ctx context.Context) error
+```
+
+In `main`: construct the store, start the server, then run `Migrate` once and `CollectGarbage` after it. Then run `CollectGarbage` again on a ticker (`-gc-interval`, default 10m, 0 disables). The server serves during `Migrate`, and a request that reaches a bucket first imports it. Library users who never call these still get correct behavior, because lazy open imports buckets. They miss only the mirror repair and blob cleanup.
+
+`CollectGarbage` covers only open buckets. Opening every bucket just to sweep it would defeat lazy open, and a bucket nobody touched has no new garbage since it was last opened.
+
+## Blob garbage collection
+
+Mark-sweep, per bucket:
+
+1. Record `sweepStart`, take a LevelDB snapshot of that bucket, and collect every live `blob` hash.
+2. Walk that bucket's `blobs/`. Delete any blob that is not live and whose mtime is older than `sweepStart - grace`. Grace defaults to a few minutes.
+
+The grace period covers writes that are mid-flight, where step 1 of a write finished but its commit isn't in the snapshot yet. The write path's `Chtimes` on existing blobs covers the dedupe case. The reader's ENOENT retry covers a blob removed right after it was looked up.
+
+Refcounts in LevelDB were rejected. LevelDB batches are blind writes, so keeping counts right would need per-hash locks across overwrite, copy, and delete, ordered with the object lock. Mark-sweep needs no write-path coordination beyond a timestamp.
+
+## Mirror
+
+The mirror is derived and best-effort. Rules:
+
+- **Update**: create the symlink at a temp name in the target directory, then rename it over the target. The rename is atomic, and the per-object lock orders concurrent updates to the same path.
+- **Paths that can't be mirrored** are skipped and logged once, and the object still exists in LevelDB. This covers `a` vs `a/b` conflicts, trailing `/`, `.` or `..` segments, and names the OS rejects. Today these fail on write. With this design they work, and the only thing missing is the mirror entry.
+- **Blobs are 0444**, so a write through a symlink fails instead of corrupting content-addressed data.
+- **Repair** (part of `Migrate`): walk each bucket's mirror against its LevelDB. Fix missing, stale, or extra symlinks. Regular files in the mirror that aren't in LevelDB are ignored: only objects written through the emulator, or by a previous version, exist. Deleting a symlink by hand doesn't delete the object, since a missing symlink looks the same as a crash. Repair just recreates it.
+
+## Migration from the legacy format
+
+Only real objects written by a previous version are migrated: a regular file with a `<file>.emumeta` beside it. Regular files without one, stray files, and symlinks are left alone and don't become objects.
+
+Migration is per bucket and happens when the bucket opens, whether that's from `Migrate` or from a request. Its state is two marker files in `.gcsemu/<bucket>/`, not database keys:
+
+| State | Action |
+|---|---|
+| No `migrated` marker | Run the import. If `<dir>/<bucket>/` doesn't exist there is nothing to import. |
+| `migrated`, no `cleaned` | Strip the `.emumeta` files. |
+| Both present | Open normally, with no walk. |
+
+**Import** walks `<dir>/<bucket>/`. For each `*.emumeta` file whose companion is a regular file:
+1. Read the metadata from the `.emumeta`.
+2. Hash and copy the companion file into a blob.
+3. `Put` the object record with `generation = mtime.UnixNano()` and `updated = mtime`. Clients holding generations from the old format can still use them in `ifGenerationMatch`.
+4. Atomically replace the file with its mirror symlink. Leave the `.emumeta` in place.
+
+If the companion is already a symlink into the bucket's blobs, a previous run got that far, and the object is skipped. A `.emumeta` with no companion file is orphaned and left for the strip step. Every step is idempotent, so a crashed import resumes on the next open. When the walk finishes, fsync, then create `migrated`.
+
+**Stripping** deletes every `*.emumeta` under the mirror, then creates `cleaned`. It only starts after `migrated` exists, so a crash never loses metadata that hasn't been imported. Strip is idempotent, and a crash partway through just reruns it on the next open.
+
+A request that triggers an import waits for it. Other buckets aren't affected. Running `Migrate` at startup means requests rarely land on a bucket that's still being imported.
+
+**Downgrade is not supported.** An old binary would treat `.gcsemu` as a bucket. It would still read content through the symlinks, but it would lose metadata once stripping has run. The README and release notes should say so.
+
+## Store interface
+
+`Store` doesn't change. `dbstore` implements it as it stands, including the `baseUrl` parameters and `os.FileInfo`, and `filestore` is untouched.
+
+A new optional interface adds ordered listing:
+
+```go
+// Store2 is a Store that can list objects in order without walking.
+type Store2 interface {
+	Store
+
+	// List calls cb for each object in bucket with the given prefix, in lexical order, starting after startAfter.
+	// If the bucket doesn't exist, it returns os.ErrNotExist.
+	List(ctx context.Context, baseUrl HttpBaseUrl, bucket, prefix, startAfter string, cb func(ctx context.Context, obj *storage.Object) error) error
+}
+```
+
+`makeBucketListResults` checks `g.store.(Store2)`. If the store has `List`, listing uses it. `List` yields complete objects, so the page needs no `SkipDir` handling and no separate `ReadMeta` pass, and `cursor` and `prefix` become the `startAfter` and `prefix` arguments. Otherwise it falls back to the existing `Walk` path unchanged.
+
+- **`memstore`** implements `List` with `AscendGreaterOrEqual` on the btree. It keeps its `Walk`.
+- **`dbstore`** implements `List` with a LevelDB iterator. Its `Walk` is a thin wrapper that calls `List` and passes a nil `FileInfo`, the same convention `memstore` uses, and its `ReadMeta` ignores `fInfo` and calls `GetMeta`.
+- **`filestore`** doesn't implement `List` and keeps using `Walk`.
+
+Preconditions and per-object locking stay in `GcsEmu`. The lock serializes writers, and readers no longer need it.
+
+## Testing
+
+- The `gcsemu_test.go` suite already runs against `memstore` and `filestore` (`TestMemStore`, `TestFileStore`), so adding `dbstore` is one more `TestDBStore`. The listing tests run both the `List` and `Walk` paths for `memstore` and `dbstore`.
+- **Concurrency**: reproduce #84. One writer repeatedly overwrites a large object with distinct contents while several readers poll it. Assert that every read's body matches its returned md5 and size. This test should fail on master.
+- **Migration**: checked-in legacy fixtures cover objects with `.emumeta`, nested paths, an empty bucket, and files without `.emumeta` (which must not be imported). Cover both paths: an import triggered by a request, and one triggered by `Migrate`. Assert the round trip of metadata and generation, symlinks in place, and `.emumeta` files gone. Inject a failure partway through to test resume. Assert that `.emumeta` files survive until the `migrated` marker exists.
+- **Lazy open**: a corrupt DB in one bucket returns 500 for that bucket's requests and is logged, while other buckets keep working. Bucket delete races with in-flight reads without hitting a closed-DB error.
+- **Mirror**: `a` and `a/b` both exist, a trailing-slash object, repair after manual symlink deletion, and a dropped-in regular file being ignored.
+- **GC**: overwrite, then sweep with grace 0, and check the old blob is gone and the current one remains. A reader retries after its blob is removed. A cross-bucket copy survives GC of the source bucket.
+
+## Rollout as PRs
+
+1. **`Store2` and `List`**: add the interface, make `makeBucketListResults` use it when available, and implement `List` on `memstore`. No behavior change for any existing store.
+2. **Add the concurrency test**, run against `memstore` and the existing `filestore` (where it's skipped).
+3. **`dbstore`**: bucket handles with lazy open, LevelDB, blobs, reads with ENOENT retry, `List`, `CollectGarbage`, and `Close`, with its own tests. Not wired into `main` yet.
+4. **Mirror and repair.**
+5. **Migration**: the import, strip, marker files, and `Migrate`.
+6. **Wiring**: a `-store` flag in `cmd/gcsemulator` (`file`, the default for now, or `db`), with `Migrate` and the GC ticker for `db`. Enable the concurrency test for `dbstore`. Making `db` the default and deprecating `filestore` is a later change.
+7. Close #84 with a link to the new work and credit to dkourilov for the generation-file and symlink idea.
+
+## Open questions
+
+1. **Hold bodies in memory or stream them?** The handlers use `[]byte` everywhere today. Blob files make streaming reads (`http.ServeContent` on the blob) easy later. This design keeps `[]byte` to limit scope.

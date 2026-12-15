@@ -193,6 +193,39 @@ func (ms *memstore) Walk(ctx context.Context, bucket string, cb func(ctx context
 	return os.ErrNotExist
 }
 
+var _ Store2 = (*memstore)(nil)
+
+func (ms *memstore) List(ctx context.Context, baseUrl HttpBaseUrl, bucket string, prefix string, startAfter string, cb func(ctx context.Context, obj *storage.Object) error) error {
+	b := ms.getBucket(bucket)
+	if b == nil {
+		return os.ErrNotExist
+	}
+
+	pivot := prefix
+	if startAfter > pivot {
+		pivot = startAfter
+	}
+
+	var err error
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	b.files.AscendGreaterOrEqual(ms.key(pivot), func(i btree.Item) bool {
+		mf := i.(*memFile)
+		name := mf.meta.Name
+		if !strings.HasPrefix(name, prefix) {
+			return false // sorted, so we're past every name with the prefix
+		}
+		if name <= startAfter {
+			return true
+		}
+		meta := mf.meta
+		InitMetaWithUrls(baseUrl, &meta, bucket, name, uint64(len(mf.data)))
+		err = cb(ctx, &meta)
+		return err == nil
+	})
+	return err
+}
+
 func (ms *memstore) ListBuckets(ctx context.Context, baseUrl HttpBaseUrl, cb func(ctx context.Context, bucket *storage.Bucket) error) error {
 	buckets := func() []*storage.Bucket {
 		ms.mu.RLock()

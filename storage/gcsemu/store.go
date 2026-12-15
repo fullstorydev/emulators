@@ -42,3 +42,15 @@ type Store interface {
 	// ListBuckets lists all the buckets.
 	ListBuckets(ctx context.Context, url HttpBaseUrl, cb func(ctx context.Context, bucket *storage.Bucket) error) error
 }
+
+// Store2 is a Store that can list a bucket's objects in lexical order without walking a file tree.
+//
+// If a Store also implements Store2, listing uses List; otherwise it falls back to Store.Walk.
+type Store2 interface {
+	Store
+
+	// List calls cb for each object in the bucket whose name has the given prefix, in lexical order, skipping any
+	// name <= startAfter. Objects are fully resolved, as if returned from GetMeta. Returns os.ErrNotExist if the
+	// bucket does not exist.
+	List(ctx context.Context, baseUrl HttpBaseUrl, bucket string, prefix string, startAfter string, cb func(ctx context.Context, obj *storage.Object) error) error
+}
