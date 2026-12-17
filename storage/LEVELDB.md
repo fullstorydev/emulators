@@ -1,6 +1,6 @@
 # gcsemu: LevelDB metadata + blob store + working copy mirror (design)
 
-Status: design; nothing described here is implemented yet except `Store2` and `List`. Follow-up to the discussion on [fullstorydev/emulators#84](https://github.com/fullstorydev/emulators/pull/84).
+Status: `Store2`/`List` and `dbstore` (LevelDB, blobs, lazy open, GC, in-memory backend) are implemented. The mirror, migration, and `main` wiring are not. Follow-up to the discussion on [fullstorydev/emulators#84](https://github.com/fullstorydev/emulators/pull/84).
 
 ## Problem
 
@@ -74,7 +74,7 @@ The dependency is `github.com/syndtr/goleveldb`, which the bigtable module alrea
 ## Operations
 
 **Write** (`finishUpload`, compose, copy):
-1. Hash the content and write it to `.gcsemu/<bucket>/tmp/<random>`. Rename it to `blobs/<hh>/<hash>`. If that blob already exists, skip the write and `Chtimes` the existing blob to now (see GC). This step runs **outside** the per-object lock, so slow writes don't block other writers.
+1. Hash the content and write it to `.gcsemu/<bucket>/tmp/<random>`. Rename it to `blobs/<hh>/<hash>`. If that blob already exists, skip the write and `Chtimes` the existing blob to now (see GC). `GcsEmu` already holds the per-object lock when it calls `Store.Add`, so in practice this step runs under that lock too; correctness doesn't depend on it.
 2. Take the per-object `TransientLockMap` lock and read the current record. Check preconditions, compute the generation, and `Put` the new record. That put is the commit point.
 3. Still holding the lock, update the mirror. Errors here are logged and never returned.
 
@@ -84,7 +84,7 @@ The dependency is `github.com/syndtr/goleveldb`, which the bigtable module alrea
 
 **Delete**: under the lock, delete the record and remove the mirror symlink. Then prune empty mirror directories as `filestore.Delete` does today. The blob stays until GC.
 
-**Copy**: within a bucket, write a new record that points at the source's blob. Across buckets, first link the blob into the destination bucket's `blobs/` with `os.Link`, falling back to a copy.
+**Copy**: within a bucket, write a new record that points at the source's blob. Across buckets, the contents are read and written as a new blob in the destination bucket (a hard link would avoid the copy and can be added later).
 
 **Create bucket**: create `.gcsemu/<bucket>/`, open the DB, write both marker files (a new bucket has nothing to migrate), then create the mirror directory.
 
@@ -188,11 +188,20 @@ Preconditions and per-object locking stay in `GcsEmu`. The lock serializes write
 - **Mirror**: `a` and `a/b` both exist, a trailing-slash object, repair after manual symlink deletion, and a dropped-in regular file being ignored.
 - **GC**: overwrite, then sweep with grace 0, and check the old blob is gone and the current one remains. A reader retries after its blob is removed. A cross-bucket copy survives GC of the source bucket.
 
+## Backends
+
+`dbstore` is written against a small backend seam, so the same code runs on disk and in memory:
+
+- **Disk backend** (`NewDBStore(dir)`): LevelDB files, blob files, and (later) the mirror, as described above.
+- **Memory backend** (`NewMemDBStore()`): an in-memory LevelDB per bucket (`storage.NewMemStorage()`) and a map of blobs. This is how the bigtable emulator's in-memory store works too.
+
+The in-memory backend can replace `memstore` once it has proven itself, which would leave one implementation of the object semantics (generations, metagenerations, listing order) instead of two. That swap is a separate change.
+
 ## Rollout as PRs
 
-1. **`Store2` and `List`**: add the interface, make `makeBucketListResults` use it when available, and implement `List` on `memstore`. No behavior change for any existing store.
-2. **Add the concurrency test**, run against `memstore` and the existing `filestore` (where it's skipped).
-3. **`dbstore`**: bucket handles with lazy open, LevelDB, blobs, reads with ENOENT retry, `List`, `CollectGarbage`, and `Close`, with its own tests. Not wired into `main` yet.
+1. **`Store2` and `List`** (done): add the interface, make `makeBucketListResults` use it when available, and implement `List` on `memstore`. No behavior change for any existing store.
+2. **Add the concurrency test** (done), run against `memstore` and the existing `filestore` (where it's skipped).
+3. **`dbstore`** (done): bucket handles with lazy open, LevelDB, blobs, reads with ENOENT retry, `List`, `CollectGarbage`, `Close`, and disk and in-memory backends, with its own tests. Not wired into `main` yet.
 4. **Mirror and repair.**
 5. **Migration**: the import, strip, marker files, and `Migrate`.
 6. **Wiring**: a `-store` flag in `cmd/gcsemulator` (`file`, the default for now, or `db`), with `Migrate` and the GC ticker for `db`. Enable the concurrency test for `dbstore`. Making `db` the default and deprecating `filestore` is a later change.
