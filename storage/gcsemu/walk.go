@@ -20,6 +20,7 @@ func (g *GcsEmu) makeBucketListResults(ctx context.Context, baseUrl HttpBaseUrl,
 	type item struct {
 		filename string
 		fInfo    os.FileInfo
+		obj      *storage.Object // set when the store resolved the object itself
 	}
 	var found []item
 	var prefixes []string
@@ -33,28 +34,9 @@ func (g *GcsEmu) makeBucketListResults(ctx context.Context, baseUrl HttpBaseUrl,
 
 	moreResults := false
 	count := 0
-	err := g.store.Walk(ctx, bucket, func(ctx context.Context, filename string, fInfo os.FileInfo) error {
-		dbgWalk("walk: %s", filename)
 
-		// If we're beyond the prefix, we're completely done.
-		if greaterThanPrefix(filename, prefix) {
-			dbgWalk("%q > prefix=%q aborting", filename, prefix)
-			return errAbort
-		}
-
-		// In the filesystem implementation, skip any directories strictly less than the cursor or prefix.
-		if fInfo != nil && fInfo.IsDir() {
-			if lessThanPrefix(filename, cursor) {
-				dbgWalk("%q < cursor=%q skip dir", filename, cursor)
-				return filepath.SkipDir
-			}
-			if lessThanPrefix(filename, prefix) {
-				dbgWalk("%q < prefix=%q skip dir", filename, prefix)
-				return filepath.SkipDir
-			}
-			return nil // keep going
-		}
-
+	// consider handles one non-directory candidate, in lexical order.
+	consider := func(filename string, fInfo os.FileInfo, obj *storage.Object) error {
 		// If the file is <= cursor, or < prefix, skip.
 		if filename <= cursor {
 			dbgWalk("%q <= cursor=%q skipping", filename, cursor)
@@ -90,9 +72,43 @@ func (g *GcsEmu) makeBucketListResults(ctx context.Context, baseUrl HttpBaseUrl,
 		found = append(found, item{
 			filename: filename,
 			fInfo:    fInfo,
+			obj:      obj,
 		})
 		return nil
-	})
+	}
+
+	var err error
+	if store2, ok := g.store.(Store2); ok {
+		err = store2.List(ctx, baseUrl, bucket, prefix, cursor, func(ctx context.Context, obj *storage.Object) error {
+			dbgWalk("list: %s", obj.Name)
+			return consider(obj.Name, nil, obj)
+		})
+	} else {
+		err = g.store.Walk(ctx, bucket, func(ctx context.Context, filename string, fInfo os.FileInfo) error {
+			dbgWalk("walk: %s", filename)
+
+			// If we're beyond the prefix, we're completely done.
+			if greaterThanPrefix(filename, prefix) {
+				dbgWalk("%q > prefix=%q aborting", filename, prefix)
+				return errAbort
+			}
+
+			// In the filesystem implementation, skip any directories strictly less than the cursor or prefix.
+			if fInfo != nil && fInfo.IsDir() {
+				if lessThanPrefix(filename, cursor) {
+					dbgWalk("%q < cursor=%q skip dir", filename, cursor)
+					return filepath.SkipDir
+				}
+				if lessThanPrefix(filename, prefix) {
+					dbgWalk("%q < prefix=%q skip dir", filename, prefix)
+					return filepath.SkipDir
+				}
+				return nil // keep going
+			}
+
+			return consider(filename, fInfo, nil)
+		})
+	}
 	// Sentinel error is not an error
 	if errors.Is(err, errAbort) {
 		err = nil
@@ -113,7 +129,9 @@ func (g *GcsEmu) makeBucketListResults(ctx context.Context, baseUrl HttpBaseUrl,
 	// Resolve the found items.
 	var items []*storage.Object
 	for _, item := range found {
-		if obj, err := g.store.ReadMeta(baseUrl, bucket, item.filename, item.fInfo); err != nil {
+		if item.obj != nil {
+			items = append(items, item.obj)
+		} else if obj, err := g.store.ReadMeta(baseUrl, bucket, item.filename, item.fInfo); err != nil {
 			// return our partial results + the cursor so that the client can retry from this point
 			g.log(nil, "failed to resolve: %s", item.filename)
 			break
