@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
@@ -20,16 +21,20 @@ func hashContents(contents []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// fsBackend keeps each bucket's data under <dir>/.gcsemu/<bucket>/.
-type fsBackend struct {
-	dir string
+// fsBucketDBs keeps each bucket's LevelDB at <dir>/.gcsemu/buckets/<bucket>/db.
+type fsBucketDBs struct {
+	root string
 }
 
-func (b *fsBackend) bucketDir(bucket string) string {
-	return filepath.Join(b.dir, dbDirName, bucket)
+func newFsBucketDBs(dir string) *fsBucketDBs {
+	return &fsBucketDBs{root: filepath.Join(dir, dbDirName, "buckets")}
 }
 
-func (b *fsBackend) open(bucket string, create bool) (*bucketStorage, error) {
+func (b *fsBucketDBs) bucketDir(bucket string) string {
+	return filepath.Join(b.root, bucket)
+}
+
+func (b *fsBucketDBs) open(bucket string, create bool) (*leveldb.DB, error) {
 	dir := b.bucketDir(bucket)
 	if !create {
 		if _, err := os.Stat(dir); err != nil {
@@ -39,31 +44,11 @@ func (b *fsBackend) open(bucket string, create bool) (*bucketStorage, error) {
 			return nil, err
 		}
 	}
-
-	blobs := &fsBlobs{
-		root: filepath.Join(dir, "blobs"),
-		tmp:  filepath.Join(dir, "tmp"),
-	}
-	if err := os.MkdirAll(blobs.root, 0777); err != nil {
-		return nil, err
-	}
-	// Anything left in tmp is from a crashed write.
-	if err := os.RemoveAll(blobs.tmp); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(blobs.tmp, 0777); err != nil {
-		return nil, err
-	}
-
 	// Don't let many buckets exhaust file descriptors.
-	db, err := leveldb.OpenFile(filepath.Join(dir, "db"), &opt.Options{OpenFilesCacheCapacity: 16})
-	if err != nil {
-		return nil, err
-	}
-	return &bucketStorage{db: db, blobs: blobs, close: db.Close}, nil
+	return leveldb.OpenFile(filepath.Join(dir, "db"), &opt.Options{OpenFilesCacheCapacity: 16})
 }
 
-func (b *fsBackend) info(bucket string) (time.Time, bool, error) {
+func (b *fsBucketDBs) info(bucket string) (time.Time, bool, error) {
 	fInfo, err := os.Stat(b.bucketDir(bucket))
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -74,8 +59,8 @@ func (b *fsBackend) info(bucket string) (time.Time, bool, error) {
 	return fInfo.ModTime(), true, nil
 }
 
-func (b *fsBackend) buckets() ([]dbBucketInfo, error) {
-	entries, err := os.ReadDir(filepath.Join(b.dir, dbDirName))
+func (b *fsBucketDBs) buckets() ([]dbBucketInfo, error) {
+	entries, err := os.ReadDir(b.root)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -96,18 +81,40 @@ func (b *fsBackend) buckets() ([]dbBucketInfo, error) {
 	return ret, nil
 }
 
-func (b *fsBackend) destroy(bucket string) error {
+func (b *fsBucketDBs) destroy(bucket string) error {
 	return os.RemoveAll(b.bucketDir(bucket))
 }
 
-// fsBlobs stores blobs as read-only files named by hash, fanned out by their first two characters.
+// fsBlobs stores blobs as read-only files named by hash, fanned out by their first two characters, at
+// <dir>/.gcsemu/blobs. In-progress writes go in <dir>/.gcsemu/tmp and are renamed into place when complete.
 type fsBlobs struct {
-	root string // finished blobs
-	tmp  string // in-progress writes, renamed into root when complete
+	root string
+	tmp  string
+
+	initOnce sync.Once
+	initErr  error
+}
+
+func newFsBlobs(dir string) *fsBlobs {
+	return &fsBlobs{
+		root: filepath.Join(dir, dbDirName, "blobs"),
+		tmp:  filepath.Join(dir, dbDirName, "tmp"),
+	}
 }
 
 func (b *fsBlobs) path(hash string) string {
 	return filepath.Join(b.root, hash[:2], hash)
+}
+
+func (b *fsBlobs) init() error {
+	b.initOnce.Do(func() {
+		// Anything left in tmp is from a write that crashed.
+		if b.initErr = os.RemoveAll(b.tmp); b.initErr != nil {
+			return
+		}
+		b.initErr = os.MkdirAll(b.tmp, 0777)
+	})
+	return b.initErr
 }
 
 func (b *fsBlobs) put(hash string, contents []byte) error {
@@ -117,6 +124,9 @@ func (b *fsBlobs) put(hash string, contents []byte) error {
 		return nil // already there, and now protected from a concurrent sweep
 	}
 
+	if err := b.init(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0777); err != nil {
 		return err
 	}
@@ -153,7 +163,7 @@ func (b *fsBlobs) remove(hash string) error {
 }
 
 func (b *fsBlobs) each(cb func(hash string, modTime time.Time) error) error {
-	return filepath.WalkDir(b.root, func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir(b.root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -169,4 +179,8 @@ func (b *fsBlobs) each(cb func(hash string, modTime time.Time) error) error {
 		}
 		return cb(d.Name(), info.ModTime())
 	})
+	if os.IsNotExist(err) {
+		return nil // no blobs yet
+	}
+	return err
 }

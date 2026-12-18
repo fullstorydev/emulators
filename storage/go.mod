@@ -5,7 +5,6 @@ go 1.26.0
 require (
 	cloud.google.com/go/storage v1.71.1
 	github.com/bluele/gcache v0.0.2
-	github.com/google/btree v1.1.3
 	github.com/syndtr/goleveldb v1.0.0
 	golang.org/x/oauth2 v0.38.0
 	google.golang.org/api v0.319.0

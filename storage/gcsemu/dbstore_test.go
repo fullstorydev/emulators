@@ -22,7 +22,7 @@ func newTestDBStore(t *testing.T) *dbstore {
 
 func TestDBStore(t *testing.T) {
 	t.Run("Disk", func(t *testing.T) { testDBStoreSuite(t, newTestDBStore(t)) })
-	t.Run("Mem", func(t *testing.T) { testDBStoreSuite(t, NewMemDBStore()) })
+	t.Run("Mem", func(t *testing.T) { testDBStoreSuite(t, NewMemStore()) })
 }
 
 func testDBStoreSuite(t *testing.T, store Store) {
@@ -73,10 +73,10 @@ func testDBStoreSuite(t *testing.T, store Store) {
 	})
 }
 
-func blobCount(t *testing.T, dir string, bucket string) int {
+func blobCount(t *testing.T, dir string) int {
 	t.Helper()
 	n := 0
-	err := filepath.WalkDir(filepath.Join(dir, dbDirName, bucket, "blobs"), func(path string, d os.DirEntry, err error) error {
+	err := filepath.WalkDir(filepath.Join(dir, dbDirName, "blobs"), func(path string, d os.DirEntry, err error) error {
 		if err == nil && !d.IsDir() {
 			n++
 		}
@@ -102,26 +102,35 @@ func TestDBStoreGarbageCollection(t *testing.T) {
 	copied, err := s.Copy("b1", "x", "b2", "x")
 	assert.NilError(t, err)
 	assert.Assert(t, copied)
-	assert.Equal(t, blobCount(t, dir, "b1"), 3)
+	assert.Equal(t, blobCount(t, dir), 3) // one, two, three; the copy shares "two"
 
 	assert.NilError(t, s.CollectGarbage(context.Background()))
-	assert.Equal(t, blobCount(t, dir, "b1"), 1)
-	assert.Equal(t, blobCount(t, dir, "b2"), 1)
+	assert.Equal(t, blobCount(t, dir), 1)
 
-	// Everything live is still readable.
-	for _, name := range []string{"x", "y"} {
-		_, contents, err := s.Get(dontNeedUrls, "b1", name)
+	for _, tc := range []struct{ bucket, name string }{{"b1", "x"}, {"b1", "y"}, {"b2", "x"}} {
+		_, contents, err := s.Get(dontNeedUrls, tc.bucket, tc.name)
 		assert.NilError(t, err)
 		assert.Equal(t, string(contents), "two")
 	}
-	_, contents, err := s.Get(dontNeedUrls, "b2", "x")
-	assert.NilError(t, err)
-	assert.Equal(t, string(contents), "two")
 
-	// Deleting the source bucket doesn't affect the copy.
-	assert.NilError(t, s.Delete("b1", ""))
-	assert.NilError(t, s.CollectGarbage(context.Background()))
-	_, contents, err = s.Get(dontNeedUrls, "b2", "x")
+	// A blob referenced only from a bucket that isn't open yet is still live.
+	assert.NilError(t, s.Add("b2", "w", []byte("only-in-b2"), newMeta()))
+	assert.NilError(t, s.Close())
+	s2 := NewDBStore(dir)
+	s2.gcGrace = 0
+	t.Cleanup(func() { _ = s2.Close() })
+	assert.NilError(t, s2.CollectGarbage(context.Background()))
+	assert.Equal(t, blobCount(t, dir), 2)
+	_, contents, err := s2.Get(dontNeedUrls, "b2", "w")
+	assert.NilError(t, err)
+	assert.Equal(t, string(contents), "only-in-b2")
+
+	// Deleting a bucket leaves its blobs until the next collection, and shared blobs stay.
+	assert.NilError(t, s2.Delete("b2", ""))
+	assert.Equal(t, blobCount(t, dir), 2)
+	assert.NilError(t, s2.CollectGarbage(context.Background()))
+	assert.Equal(t, blobCount(t, dir), 1)
+	_, contents, err = s2.Get(dontNeedUrls, "b1", "x")
 	assert.NilError(t, err)
 	assert.Equal(t, string(contents), "two")
 }
@@ -134,16 +143,16 @@ func TestDBStoreGarbageCollectionGrace(t *testing.T) {
 	assert.NilError(t, s.Add("b", "x", []byte("one"), newMeta()))
 	assert.NilError(t, s.Add("b", "x", []byte("two"), newMeta()))
 	assert.NilError(t, s.CollectGarbage(context.Background()))
-	assert.Equal(t, blobCount(t, dir, "b"), 2, "young blobs survive the default grace period")
+	assert.Equal(t, blobCount(t, dir), 2, "young blobs survive the default grace period")
 
 	s.gcGrace = time.Millisecond
 	time.Sleep(5 * time.Millisecond)
 	assert.NilError(t, s.CollectGarbage(context.Background()))
-	assert.Equal(t, blobCount(t, dir, "b"), 1)
+	assert.Equal(t, blobCount(t, dir), 1)
 }
 
 func TestDBStoreReadRetriesWhenBlobCollected(t *testing.T) {
-	s := NewMemDBStore()
+	s := NewMemStore()
 	assert.NilError(t, s.Add("b", "x", []byte("one"), newMeta()))
 
 	// Remove the blob behind the record's back; the read fails after retrying rather than returning bad data.
@@ -151,7 +160,7 @@ func TestDBStoreReadRetriesWhenBlobCollected(t *testing.T) {
 	assert.NilError(t, err)
 	rec, err := h.getRecord("x")
 	assert.NilError(t, err)
-	assert.NilError(t, h.blobs.remove(rec.Blob))
+	assert.NilError(t, s.blobs.remove(rec.Blob))
 	_, _, err = s.Get(dontNeedUrls, "b", "x")
 	assert.ErrorContains(t, err, "keeps disappearing")
 }
@@ -164,7 +173,7 @@ func TestDBStoreLazyOpen(t *testing.T) {
 	assert.NilError(t, s.Add("good", "x", []byte("one"), newMeta()))
 
 	// A bucket whose database can't be opened fails only its own requests, and is retried later.
-	badDb := filepath.Join(dir, dbDirName, "bad", "db")
+	badDb := filepath.Join(dir, dbDirName, "buckets", "bad", "db")
 	assert.NilError(t, os.MkdirAll(filepath.Dir(badDb), 0777))
 	assert.NilError(t, os.WriteFile(badDb, []byte("not a directory"), 0666))
 	_, _, err := s.Get(dontNeedUrls, "bad", "x")
@@ -196,7 +205,7 @@ func TestDBStoreLazyOpen(t *testing.T) {
 }
 
 func TestDBStoreMissing(t *testing.T) {
-	s := NewMemDBStore()
+	s := NewMemStore()
 	meta, err := s.GetMeta(dontNeedUrls, "nope", "x")
 	assert.NilError(t, err)
 	assert.Assert(t, meta == nil)
@@ -215,7 +224,7 @@ func TestDBStoreMissing(t *testing.T) {
 }
 
 func TestDBStoreGenerationIncreases(t *testing.T) {
-	s := NewMemDBStore()
+	s := NewMemStore()
 	var last int64
 	for i := 0; i < 50; i++ {
 		assert.NilError(t, s.Add("b", "x", []byte{byte(i)}, newMeta()))

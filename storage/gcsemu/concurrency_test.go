@@ -21,9 +21,6 @@ func TestConcurrentReadWrite(t *testing.T) {
 	t.Run("DBStore", func(t *testing.T) {
 		testConcurrentReadWrite(t, newTestBucket(t, newTestDBStore(t)))
 	})
-	t.Run("MemDBStore", func(t *testing.T) {
-		testConcurrentReadWrite(t, newTestBucket(t, NewMemDBStore()))
-	})
 	t.Run("FileStore", func(t *testing.T) {
 		t.Skip("filestore writes files in place; readers can observe partial writes")
 		testConcurrentReadWrite(t, newTestBucket(t, NewFileStore(t.TempDir())))

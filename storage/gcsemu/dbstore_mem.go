@@ -10,23 +10,22 @@ import (
 	lstorage "github.com/syndtr/goleveldb/leveldb/storage"
 )
 
-// memBackend keeps everything in memory, using in-memory LevelDBs.
-type memBackend struct {
+// memBucketDBs keeps each bucket's LevelDB in memory.
+type memBucketDBs struct {
 	mu         sync.Mutex
-	bucketData map[string]*memBucketData
+	bucketData map[string]*memBucketDB
 }
 
-type memBucketData struct {
+type memBucketDB struct {
 	created time.Time
 	db      *leveldb.DB
-	blobs   *memBlobs
 }
 
-func newMemBackend() *memBackend {
-	return &memBackend{bucketData: map[string]*memBucketData{}}
+func newMemBucketDBs() *memBucketDBs {
+	return &memBucketDBs{bucketData: map[string]*memBucketDB{}}
 }
 
-func (b *memBackend) open(bucket string, create bool) (*bucketStorage, error) {
+func (b *memBucketDBs) open(bucket string, create bool) (*leveldb.DB, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -39,15 +38,15 @@ func (b *memBackend) open(bucket string, create bool) (*bucketStorage, error) {
 		if err != nil {
 			return nil, err
 		}
-		data = &memBucketData{created: time.Now(), db: db, blobs: &memBlobs{m: map[string]memBlob{}}}
+		data = &memBucketDB{created: time.Now(), db: db}
 		b.bucketData[bucket] = data
 	}
-	// Closing the bucket's handle closes the database, which is only done when the bucket is deleted or the store is
-	// closed; either way the data is gone.
-	return &bucketStorage{db: data.db, blobs: data.blobs, close: data.db.Close}, nil
+	// The handle closes the database only when the bucket is deleted or the store is closed; either way the data is
+	// gone for good.
+	return data.db, nil
 }
 
-func (b *memBackend) info(bucket string) (time.Time, bool, error) {
+func (b *memBucketDBs) info(bucket string) (time.Time, bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	data := b.bucketData[bucket]
@@ -57,7 +56,7 @@ func (b *memBackend) info(bucket string) (time.Time, bool, error) {
 	return data.created, true, nil
 }
 
-func (b *memBackend) buckets() ([]dbBucketInfo, error) {
+func (b *memBucketDBs) buckets() ([]dbBucketInfo, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var ret []dbBucketInfo
@@ -67,7 +66,7 @@ func (b *memBackend) buckets() ([]dbBucketInfo, error) {
 	return ret, nil
 }
 
-func (b *memBackend) destroy(bucket string) error {
+func (b *memBucketDBs) destroy(bucket string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.bucketData, bucket)
@@ -79,9 +78,14 @@ type memBlob struct {
 	modTime time.Time
 }
 
+// memBlobs keeps blobs in memory.
 type memBlobs struct {
 	mu sync.Mutex
 	m  map[string]memBlob
+}
+
+func newMemBlobs() *memBlobs {
+	return &memBlobs{m: map[string]memBlob{}}
 }
 
 func (b *memBlobs) put(hash string, contents []byte) error {

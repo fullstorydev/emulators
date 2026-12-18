@@ -54,7 +54,6 @@ func TestList(t *testing.T) {
 		{"MemStoreWalk", func(t *testing.T) Store { return walkOnlyStore{NewMemStore()} }, false},
 		{"DBStoreList", func(t *testing.T) Store { return newTestDBStore(t) }, true},
 		{"DBStoreWalk", func(t *testing.T) Store { return walkOnlyStore{newTestDBStore(t)} }, false},
-		{"MemDBStoreList", func(t *testing.T) Store { return NewMemDBStore() }, true},
 	}
 	for _, tc := range stores {
 		t.Run(tc.name, func(t *testing.T) {
