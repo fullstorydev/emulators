@@ -98,7 +98,7 @@ If `oldSha == newSha` (rewriting the same bytes), step 6 is skipped, so the obje
 
 **Create bucket**: create `.gcsemu/buckets/<bucket>/`, open the DB, write both marker files (a new bucket has nothing to migrate), then create the mirror directory.
 
-**Delete bucket**: under the mutation lock and the handle's write lock, scan the bucket's DB and note every `(object, sha)`. Close the DB and destroy the bucket's directory and mirror. Then, for each noted pair, delete its backreference and unlink any blob left with none. The bucket goes first: a crash partway leaves leaked backreferences, never a bucket whose blobs are missing.
+**Delete bucket**: under the mutation lock and the handle's write lock, scan the bucket's DB and note every `(object, sha)`. Close the DB and destroy the bucket's directory and mirror. Then, for each noted pair, delete its backreference and unlink any blob left with none. The bucket goes first: a crash partway leaves leaked backreferences, never a bucket whose blobs are missing. This is proportional to the bucket's size, which is fine: deleting a bucket is expensive on real GCS too.
 
 ## Blob lifecycle
 
@@ -108,7 +108,7 @@ Mutations add a backreference before committing the new record, and remove the o
 
 Why not counters: a reference is a set member, so adding or removing one twice is harmless, and there is no count to get wrong after a crash or a retry. A counter in a LevelDB value would need the read-modify-write to be atomic with the commit.
 
-There is no background garbage collection. Blobs are deleted as soon as the last reference goes. The only thing that could ever accumulate is the leak above. A later, optional **scrub** can reconcile `refs/`, `blobs/`, and the bucket DBs (delete backreferences whose record doesn't exist, delete blobs with no backreferences, and add backreferences for records that lack one). It must run with the store idle or hold the mutation lock throughout, and it opens every bucket, so it belongs in an explicit maintenance mode, not a ticker.
+There is no background garbage collection. Blobs are deleted as soon as the last reference goes. The only thing that could ever accumulate is the leak above, and a startup consistency check (see Rollout, step 7) cleans it up.
 
 ## Public methods for main
 
@@ -211,7 +211,8 @@ Preconditions and per-object locking stay in `GcsEmu`. The lock serializes write
 4. **Mirror and repair.**
 5. **Migration**: the import, strip, marker files, and `Migrate`.
 6. **Wiring**: a `-store` flag in `cmd/gcsemulator` (`file`, the default for now, or `db`), with `Migrate` for `db`. Enable the concurrency test for `dbstore`. Making `db` the default and deprecating `filestore` is a later change.
-7. Close #84 with a link to the new work and credit to dkourilov for the generation-file and symlink idea.
+7. **Startup consistency check** (follow-up): an explicit method, run from `main` before serving (and after `Migrate`), that repairs what a crash can leave behind. With no requests running it needs no locking. It walks the refs DB and deletes every backreference whose object record doesn't exist or no longer points at that blob. It walks each bucket's DB and deletes any record whose blob file is missing, which can't happen from this code's crash orderings but can from outside damage. It deletes blob files that have no backreferences. Cost is proportional to the store's size, so it's opt-in or run on a flag, not every request. This opens every bucket, so it defeats lazy open for that run.
+8. Close #84 with a link to the new work and credit to dkourilov for the generation-file and symlink idea.
 
 ## Open questions
 

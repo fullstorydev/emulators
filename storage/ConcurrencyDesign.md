@@ -49,7 +49,7 @@ Checking whether the blob exists and installing it (step 3) must be inside the m
 
 `Copy` reads the source and `Add`s the destination. If the destination's contents match an existing blob, step 3 finds it and only adds a reference.
 
-**Deleting a bucket**, under the mutation lock and the bucket's handle write lock: read every `(object, sha)` pair from the bucket's DB, close and destroy the bucket, then delete each pair's reference and unlink any blob left without references. A bucket that was never opened is opened just long enough to read its records.
+**Deleting a bucket**, under the mutation lock and the bucket's handle write lock (cost proportional to the bucket's size, which is acceptable; it is expensive on real GCS too): read every `(object, sha)` pair from the bucket's DB, close and destroy the bucket, then delete each pair's reference and unlink any blob left without references. A bucket that was never opened is opened just long enough to read its records.
 
 ## Crash safety
 
@@ -74,6 +74,6 @@ Listing iterates one LevelDB iterator, which sees a consistent snapshot of the b
 ## What's left out
 
 - **No background garbage collection.** Blobs are unlinked when their last reference goes. Only crash leaks can accumulate.
-- **Optional scrub (not built).** A maintenance pass that, with the store idle or the mutation lock held throughout, deletes references whose record doesn't exist, deletes blobs with no references, and adds references for records that lack one. It opens every bucket, so it should be an explicit operation, not a ticker.
+- **Startup consistency check (planned, not built).** An explicit pass run before serving, so it needs no locking. It walks the reference DB and deletes references whose record doesn't exist or no longer points at that blob. It walks each bucket and deletes records whose blob file is missing. It deletes blobs that have no references. This is what reclaims crash leaks. It opens every bucket and is proportional to store size, so it's opt-in.
 - **No cross-process safety.** A second emulator on the same directory, or any other program editing it, can corrupt the store. LevelDB's own directory lock catches some second openers, but that is a side effect.
 - **No write parallelism.** All mutations are serialized by the mutation lock. They're short (LevelDB writes and a rename), and slow content writes stay outside it. If it becomes a bottleneck, the lock can be sharded by sha prefix for blob changes plus a per-bucket lock for records, at the cost of a more complicated order.
