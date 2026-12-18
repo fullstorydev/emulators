@@ -74,7 +74,7 @@ The dependency is `github.com/syndtr/goleveldb`, which the bigtable module alrea
 
 ## Operations
 
-All mutations (object writes, metadata updates, deletes, bucket deletes) run under one in-process mutex, the **mutation lock**. `GcsEmu` already holds the per-object lock when it calls the store, so the order is always per-object lock, then mutation lock, then bucket handle. The mutation lock is held only for LevelDB operations and a rename, never for hashing or copying content. gcsemu doesn't support other programs modifying its directory while it runs, so the lock is all the coordination this needs, and nothing relies on LevelDB transactions or atomic batches.
+See [ConcurrencyDesign.md](ConcurrencyDesign.md) for the concurrency model, which outlives this plan. In short: all mutations (object writes, metadata updates, deletes, bucket deletes) run under one in-process mutex, the **mutation lock**. `GcsEmu` already holds the per-object lock when it calls the store, so the order is always per-object lock, then mutation lock, then bucket handle. The mutation lock is held only for LevelDB operations and a rename, never for hashing or copying content. gcsemu doesn't support other programs modifying its directory while it runs, so the lock is all the coordination this needs, and nothing relies on LevelDB transactions or atomic batches.
 
 **Write** (`Add`):
 1. *Outside the lock:* hash the content and write it to `.gcsemu/tmp/<random>` (mode 0444). This is the slow part.
