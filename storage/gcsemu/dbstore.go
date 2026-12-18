@@ -19,11 +19,9 @@ import (
 // See LEVELDB.md for the design.
 
 const (
-	// How many times a read retries when the blob it found was garbage collected out from under it.
-	maxBlobRetries = 3
-
-	// Blobs younger than this are never garbage collected, which covers writes that are in flight.
-	defaultGcGrace = 5 * time.Minute
+	// How many times a read retries when the blob it found was removed out from under it, because the object it was
+	// reading got overwritten or deleted in the meantime.
+	maxBlobRetries = 10
 )
 
 // dbRecord is the value stored in a bucket's LevelDB for each object.
@@ -33,16 +31,33 @@ type dbRecord struct {
 	Meta *storage.Object `json:"meta"` // scrubbed, but includes Generation, Metageneration, Updated, TimeCreated
 }
 
-// blobStore holds immutable, content-addressed blobs, shared by every bucket in a dbstore.
+// stagedBlob is content that has been written to a temporary location but isn't part of the blob store yet.
+type stagedBlob struct {
+	hash string // sha256 hex of the contents
+	path string // disk: the temp file
+	data []byte // memory: the contents
+}
+
+// blobStore holds immutable, content-addressed blobs, shared by every bucket in a dbstore. It tracks which objects use
+// each blob with backreferences, and a blob exists exactly as long as it has at least one. A reference is a string of
+// the form "<bucket>/<object>".
+//
+// stage and get can be called at any time. addRef and removeRef must be called with the store's mutation lock held.
 type blobStore interface {
-	// put stores the blob. It's a no-op for a blob that already exists, except that it refreshes the blob's mod time.
-	put(hash string, contents []byte) error
+	// stage writes the contents to a temporary location. It takes no lock, because it's the slow part of a write.
+	stage(contents []byte) (*stagedBlob, error)
+	// discard drops a staged blob that was never passed to addRef.
+	discard(sb *stagedBlob)
+	// addRef installs the staged blob unless it already exists, then records the reference. The staged blob is
+	// consumed whether or not this succeeds.
+	addRef(sb *stagedBlob, ref string) error
+	// removeRef drops the reference, and the blob itself if that was its last one. Removing a reference that doesn't
+	// exist is not an error.
+	removeRef(hash string, ref string) error
 	// get returns os.ErrNotExist if the blob is missing.
 	get(hash string) ([]byte, error)
-	// remove deletes the blob; no error if it's already gone.
-	remove(hash string) error
-	// each calls cb for every blob.
-	each(cb func(hash string, modTime time.Time) error) error
+	// close releases any resources.
+	close() error
 }
 
 type dbBucketInfo struct {
@@ -68,15 +83,12 @@ type dbstore struct {
 	dbs   bucketDBs
 	blobs blobStore
 
-	// Writes hold this for reading from the moment they store a blob until the record that refers to it is committed.
-	// The garbage collector holds it for writing while it deletes blobs, so it can't remove a blob that a write has
-	// just reused but not yet committed.
-	gcMu sync.RWMutex
+	// mutMu serializes all mutations. It's taken after any per-object lock held by the caller, and before any bucket
+	// handle lock. It is held only for LevelDB operations and renames, never for hashing or copying contents.
+	mutMu sync.Mutex
 
 	mu      sync.Mutex // guards buckets; also held while opening or deleting a bucket
 	buckets map[string]*bucketHandle
-
-	gcGrace time.Duration
 }
 
 var _ Store2 = (*dbstore)(nil)
@@ -96,7 +108,6 @@ func newDBStore(dbs bucketDBs, blobs blobStore) *dbstore {
 		dbs:     dbs,
 		blobs:   blobs,
 		buckets: map[string]*bucketHandle{},
-		gcGrace: defaultGcGrace,
 	}
 }
 
@@ -106,8 +117,6 @@ type bucketHandle struct {
 
 	mu     sync.RWMutex // read-locked by operations, write-locked to close
 	closed bool
-
-	wmu sync.Mutex // serializes read-modify-write of a record
 }
 
 // getBucket returns the open handle for a bucket, opening it if necessary. Returns nil if the bucket doesn't exist and
@@ -266,22 +275,19 @@ func (s *dbstore) GetMeta(baseUrl HttpBaseUrl, bucket string, filename string) (
 }
 
 func (s *dbstore) Add(bucket string, filename string, contents []byte, meta *storage.Object) error {
-	hash := hashContents(contents)
+	// The slow part, done before taking the mutation lock.
+	staged, err := s.blobs.stage(contents)
+	if err != nil {
+		return fmt.Errorf("writing blob for %s/%s: %w", bucket, filename, err)
+	}
 
-	s.gcMu.RLock()
-	defer s.gcMu.RUnlock()
+	s.mutMu.Lock()
+	defer s.mutMu.Unlock()
 
 	return s.withBucket(bucket, true, func(h *bucketHandle) error {
-		// The blob goes in first. Nothing refers to it until the record is committed below.
-		if err := s.blobs.put(hash, contents); err != nil {
-			return fmt.Errorf("writing blob for %s/%s: %w", bucket, filename, err)
-		}
-
-		h.wmu.Lock()
-		defer h.wmu.Unlock()
-
 		prev, err := h.getRecord(filename)
 		if err != nil {
+			s.blobs.discard(staged)
 			return err
 		}
 
@@ -298,16 +304,33 @@ func (s *dbstore) Add(bucket string, filename string, contents []byte, meta *sto
 			meta.TimeCreated = meta.Updated
 		}
 
+		// Order matters: the new blob and its reference exist before the record that makes them visible, and the old
+		// reference goes only after. A crash can leak a blob or a reference, but never leaves a record without a blob.
+		ref := blobRef(bucket, filename)
+		if err := s.blobs.addRef(staged, ref); err != nil {
+			return fmt.Errorf("writing blob for %s/%s: %w", bucket, filename, err)
+		}
 		m := *meta
-		return h.putRecord(filename, &dbRecord{Blob: hash, Size: uint64(len(contents)), Meta: &m})
+		if err := h.putRecord(filename, &dbRecord{Blob: staged.hash, Size: uint64(len(contents)), Meta: &m}); err != nil {
+			if prev == nil || prev.Blob != staged.hash {
+				_ = s.blobs.removeRef(staged.hash, ref) // best effort; a failure only leaks
+			}
+			return err
+		}
+		if prev != nil && prev.Blob != staged.hash {
+			if err := s.blobs.removeRef(prev.Blob, ref); err != nil {
+				return fmt.Errorf("releasing old blob of %s/%s: %w", bucket, filename, err)
+			}
+		}
+		return nil
 	})
 }
 
 func (s *dbstore) UpdateMeta(bucket string, filename string, meta *storage.Object, metagen int64) error {
-	return s.withBucket(bucket, false, func(h *bucketHandle) error {
-		h.wmu.Lock()
-		defer h.wmu.Unlock()
+	s.mutMu.Lock()
+	defer s.mutMu.Unlock()
 
+	return s.withBucket(bucket, false, func(h *bucketHandle) error {
 		prev, err := h.getRecord(filename)
 		if err != nil {
 			return err
@@ -345,10 +368,11 @@ func (s *dbstore) Delete(bucket string, filename string) error {
 	if filename == "" {
 		return s.deleteBucket(bucket)
 	}
-	return s.withBucket(bucket, false, func(h *bucketHandle) error {
-		h.wmu.Lock()
-		defer h.wmu.Unlock()
 
+	s.mutMu.Lock()
+	defer s.mutMu.Unlock()
+
+	return s.withBucket(bucket, false, func(h *bucketHandle) error {
 		rec, err := h.getRecord(filename)
 		if err != nil {
 			return err
@@ -356,14 +380,21 @@ func (s *dbstore) Delete(bucket string, filename string) error {
 		if rec == nil {
 			return os.ErrNotExist
 		}
+		// The record goes first, so no reader finds a record whose blob is already gone.
 		if err := h.db.Delete([]byte(filename), nil); err != nil {
 			return fmt.Errorf("deleting %s/%s: %w", bucket, filename, err)
+		}
+		if err := s.blobs.removeRef(rec.Blob, blobRef(bucket, filename)); err != nil {
+			return fmt.Errorf("releasing blob of %s/%s: %w", bucket, filename, err)
 		}
 		return nil
 	})
 }
 
+// deleteBucket destroys a bucket and releases every blob reference it held.
 func (s *dbstore) deleteBucket(bucket string) error {
+	s.mutMu.Lock()
+	defer s.mutMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -373,18 +404,49 @@ func (s *dbstore) deleteBucket(bucket string) error {
 		return os.ErrNotExist
 	}
 
-	if h := s.buckets[bucket]; h != nil {
-		// Waits for in-flight operations, then shuts out new ones.
-		h.mu.Lock()
-		h.closed = true
-		err := h.db.Close()
-		h.mu.Unlock()
-		delete(s.buckets, bucket)
+	h := s.buckets[bucket]
+	if h == nil {
+		// Not open; open it just long enough to read its records.
+		db, err := s.dbs.open(bucket, false)
 		if err != nil {
-			return fmt.Errorf("closing bucket %s: %w", bucket, err)
+			return fmt.Errorf("opening bucket %s: %w", bucket, err)
+		}
+		if db == nil {
+			return os.ErrNotExist
+		}
+		h = &bucketHandle{name: bucket, db: db}
+	}
+
+	// Waits for in-flight operations, then shuts out new ones.
+	h.mu.Lock()
+	h.closed = true
+	refs := map[string]string{} // object -> blob
+	it := h.db.NewIterator(nil, nil)
+	for it.Next() {
+		rec := &dbRecord{}
+		if err := json.Unmarshal(it.Value(), rec); err == nil {
+			refs[string(it.Key())] = rec.Blob
+		} // an unreadable record can't be released, so it leaks its blob
+	}
+	it.Release()
+	err := h.db.Close()
+	h.mu.Unlock()
+	delete(s.buckets, bucket)
+	if err != nil {
+		return fmt.Errorf("closing bucket %s: %w", bucket, err)
+	}
+
+	// The bucket goes first. A crash after this leaks references and blobs, and never leaves a record without a blob.
+	if err := s.dbs.destroy(bucket); err != nil {
+		return err
+	}
+	var errs []error
+	for name, blob := range refs {
+		if err := s.blobs.removeRef(blob, blobRef(bucket, name)); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	return s.dbs.destroy(bucket)
+	return errors.Join(errs...)
 }
 
 func (s *dbstore) ReadMeta(baseUrl HttpBaseUrl, bucket string, filename string, _ os.FileInfo) (*storage.Object, error) {
@@ -441,78 +503,10 @@ func (s *dbstore) ListBuckets(ctx context.Context, baseUrl HttpBaseUrl, cb func(
 	return nil
 }
 
-// CollectGarbage deletes blobs that no object in any bucket refers to. It opens every bucket to find out which blobs are
-// live, so it's the one operation that defeats lazy opening. A bucket that can't be opened stops the sweep, because
-// without its records every blob might be garbage.
-func (s *dbstore) CollectGarbage(ctx context.Context) error {
-	// Blobs written after this point are younger than the cutoff, so they survive even if the marking misses them.
-	cutoff := time.Now().Add(-s.gcGrace)
-
-	infos, err := s.dbs.buckets()
-	if err != nil {
-		return err
-	}
-
-	live := map[string]bool{}
-	for _, info := range infos {
-		if err := s.markBucket(ctx, info.name, live); err != nil {
-			return fmt.Errorf("collecting garbage: bucket %s: %w", info.name, err)
-		}
-	}
-
-	// No write can be between storing a blob and committing its record while we sweep.
-	s.gcMu.Lock()
-	defer s.gcMu.Unlock()
-
-	var dead []string
-	err = s.blobs.each(func(hash string, modTime time.Time) error {
-		if !live[hash] && modTime.Before(cutoff) {
-			dead = append(dead, hash)
-		}
-		return ctx.Err()
-	})
-	if err != nil {
-		return err
-	}
-	for _, hash := range dead {
-		if err := s.blobs.remove(hash); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// markBucket adds every blob the bucket refers to into live.
-func (s *dbstore) markBucket(ctx context.Context, bucket string, live map[string]bool) error {
-	err := s.withBucket(bucket, false, func(h *bucketHandle) error {
-		snap, err := h.db.GetSnapshot()
-		if err != nil {
-			return err
-		}
-		defer snap.Release()
-
-		it := snap.NewIterator(nil, nil)
-		defer it.Release()
-		for it.Next() {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			rec := &dbRecord{}
-			if err := json.Unmarshal(it.Value(), rec); err != nil {
-				return fmt.Errorf("corrupt record for %s/%s: %w", bucket, string(it.Key()), err)
-			}
-			live[rec.Blob] = true
-		}
-		return it.Error()
-	})
-	if errors.Is(err, os.ErrNotExist) {
-		return nil // deleted since we listed the buckets
-	}
-	return err
-}
-
-// Close closes every open bucket. The store can't be used afterward, except that buckets reopen on demand.
+// Close closes every open bucket and the blob store. Buckets reopen on demand afterward.
 func (s *dbstore) Close() error {
+	s.mutMu.Lock()
+	defer s.mutMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -526,5 +520,13 @@ func (s *dbstore) Close() error {
 		h.mu.Unlock()
 		delete(s.buckets, name)
 	}
+	if err := s.blobs.close(); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
+}
+
+// blobRef is the backreference an object holds on its blob. Bucket names can't contain '/', so it's unambiguous.
+func blobRef(bucket string, filename string) string {
+	return bucket + "/" + filename
 }

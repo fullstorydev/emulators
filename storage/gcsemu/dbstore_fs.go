@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sync"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/opt"
+	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
 const dbDirName = ".gcsemu"
@@ -86,19 +86,23 @@ func (b *fsBucketDBs) destroy(bucket string) error {
 }
 
 // fsBlobs stores blobs as read-only files named by hash, fanned out by their first two characters, at
-// <dir>/.gcsemu/blobs. In-progress writes go in <dir>/.gcsemu/tmp and are renamed into place when complete.
+// <dir>/.gcsemu/blobs. Backreferences live in a LevelDB at <dir>/.gcsemu/refs, with keys "<sha>/<bucket>/<object>" and
+// empty values. In-progress writes go in <dir>/.gcsemu/tmp and are renamed into place when complete.
 type fsBlobs struct {
-	root string
-	tmp  string
+	root     string
+	tmp      string
+	refsPath string
 
-	initOnce sync.Once
-	initErr  error
+	mu   sync.Mutex // guards the lazily opened state below
+	refs *leveldb.DB
+	init bool
 }
 
 func newFsBlobs(dir string) *fsBlobs {
 	return &fsBlobs{
-		root: filepath.Join(dir, dbDirName, "blobs"),
-		tmp:  filepath.Join(dir, dbDirName, "tmp"),
+		root:     filepath.Join(dir, dbDirName, "blobs"),
+		tmp:      filepath.Join(dir, dbDirName, "tmp"),
+		refsPath: filepath.Join(dir, dbDirName, "refs"),
 	}
 }
 
@@ -106,33 +110,36 @@ func (b *fsBlobs) path(hash string) string {
 	return filepath.Join(b.root, hash[:2], hash)
 }
 
-func (b *fsBlobs) init() error {
-	b.initOnce.Do(func() {
-		// Anything left in tmp is from a write that crashed.
-		if b.initErr = os.RemoveAll(b.tmp); b.initErr != nil {
-			return
-		}
-		b.initErr = os.MkdirAll(b.tmp, 0777)
-	})
-	return b.initErr
+// open prepares the temp directory and opens the refs database, the first time it's needed. Failures are retried.
+func (b *fsBlobs) open() (*leveldb.DB, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.init {
+		return b.refs, nil
+	}
+	// Anything left in tmp is from a write that crashed.
+	if err := os.RemoveAll(b.tmp); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(b.tmp, 0777); err != nil {
+		return nil, err
+	}
+	db, err := leveldb.OpenFile(b.refsPath, &opt.Options{OpenFilesCacheCapacity: 16})
+	if err != nil {
+		return nil, fmt.Errorf("opening blob references: %w", err)
+	}
+	b.refs = db
+	b.init = true
+	return db, nil
 }
 
-func (b *fsBlobs) put(hash string, contents []byte) error {
-	p := b.path(hash)
-	now := time.Now()
-	if err := os.Chtimes(p, now, now); err == nil {
-		return nil // already there, and now protected from a concurrent sweep
-	}
-
-	if err := b.init(); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0777); err != nil {
-		return err
+func (b *fsBlobs) stage(contents []byte) (*stagedBlob, error) {
+	if _, err := b.open(); err != nil {
+		return nil, err
 	}
 	f, err := os.CreateTemp(b.tmp, "blob-*")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	_, err = f.Write(contents)
 	if cerr := f.Close(); err == nil {
@@ -141,11 +148,66 @@ func (b *fsBlobs) put(hash string, contents []byte) error {
 	if err == nil {
 		err = os.Chmod(f.Name(), 0444)
 	}
-	if err == nil {
-		err = os.Rename(f.Name(), p)
-	}
 	if err != nil {
 		_ = os.Remove(f.Name())
+		return nil, err
+	}
+	return &stagedBlob{hash: hashContents(contents), path: f.Name()}, nil
+}
+
+func (b *fsBlobs) discard(sb *stagedBlob) {
+	if sb.path != "" {
+		_ = os.Remove(sb.path)
+		sb.path = ""
+	}
+}
+
+func refKey(hash string, ref string) []byte {
+	return []byte(hash + "/" + ref)
+}
+
+func (b *fsBlobs) addRef(sb *stagedBlob, ref string) error {
+	defer b.discard(sb) // a no-op once the file has been renamed into place
+
+	db, err := b.open()
+	if err != nil {
+		return err
+	}
+	p := b.path(sb.hash)
+	if _, err := os.Stat(p); err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(p), 0777); err != nil {
+			return err
+		}
+		if err := os.Rename(sb.path, p); err != nil {
+			return err
+		}
+		sb.path = ""
+	}
+	// The blob goes in first, so a crash here leaks a blob with no references rather than a reference with no blob.
+	return db.Put(refKey(sb.hash, ref), nil, nil)
+}
+
+func (b *fsBlobs) removeRef(hash string, ref string) error {
+	db, err := b.open()
+	if err != nil {
+		return err
+	}
+	if err := db.Delete(refKey(hash, ref), nil); err != nil {
+		return err
+	}
+	it := db.NewIterator(util.BytesPrefix([]byte(hash+"/")), nil)
+	more := it.Next()
+	it.Release()
+	if err := it.Error(); err != nil {
+		return err
+	}
+	if more {
+		return nil
+	}
+	if err := os.Remove(b.path(hash)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil
@@ -155,32 +217,14 @@ func (b *fsBlobs) get(hash string) ([]byte, error) {
 	return os.ReadFile(b.path(hash))
 }
 
-func (b *fsBlobs) remove(hash string) error {
-	if err := os.Remove(b.path(hash)); err != nil && !os.IsNotExist(err) {
-		return err
+func (b *fsBlobs) close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.init {
+		return nil
 	}
-	return nil
-}
-
-func (b *fsBlobs) each(cb func(hash string, modTime time.Time) error) error {
-	err := filepath.WalkDir(b.root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return fmt.Errorf("stat %s: %w", path, err)
-		}
-		return cb(d.Name(), info.ModTime())
-	})
-	if os.IsNotExist(err) {
-		return nil // no blobs yet
-	}
-	return err
+	b.init = false
+	db := b.refs
+	b.refs = nil
+	return db.Close()
 }

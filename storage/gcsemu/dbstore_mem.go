@@ -73,61 +73,58 @@ func (b *memBucketDBs) destroy(bucket string) error {
 	return nil
 }
 
-type memBlob struct {
-	data    []byte
-	modTime time.Time
-}
-
-// memBlobs keeps blobs in memory.
+// memBlobs keeps blobs and their backreferences in memory.
 type memBlobs struct {
-	mu sync.Mutex
-	m  map[string]memBlob
+	mu   sync.Mutex
+	data map[string][]byte
+	refs map[string]map[string]struct{}
 }
 
 func newMemBlobs() *memBlobs {
-	return &memBlobs{m: map[string]memBlob{}}
+	return &memBlobs{data: map[string][]byte{}, refs: map[string]map[string]struct{}{}}
 }
 
-func (b *memBlobs) put(hash string, contents []byte) error {
+func (b *memBlobs) stage(contents []byte) (*stagedBlob, error) {
+	return &stagedBlob{hash: hashContents(contents), data: append([]byte(nil), contents...)}, nil
+}
+
+func (b *memBlobs) discard(sb *stagedBlob) {
+	sb.data = nil
+}
+
+func (b *memBlobs) addRef(sb *stagedBlob, ref string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	blob, ok := b.m[hash]
-	if !ok {
-		blob.data = append([]byte(nil), contents...)
+	if _, ok := b.data[sb.hash]; !ok {
+		b.data[sb.hash] = sb.data
+		b.refs[sb.hash] = map[string]struct{}{}
 	}
-	blob.modTime = time.Now()
-	b.m[hash] = blob
+	b.refs[sb.hash][ref] = struct{}{}
+	sb.data = nil
+	return nil
+}
+
+func (b *memBlobs) removeRef(hash string, ref string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.refs[hash], ref)
+	if len(b.refs[hash]) == 0 {
+		delete(b.refs, hash)
+		delete(b.data, hash)
+	}
 	return nil
 }
 
 func (b *memBlobs) get(hash string) ([]byte, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	blob, ok := b.m[hash]
+	data, ok := b.data[hash]
 	if !ok {
 		return nil, fmt.Errorf("blob %s: %w", hash, os.ErrNotExist)
 	}
-	return blob.data, nil
+	return data, nil
 }
 
-func (b *memBlobs) remove(hash string) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	delete(b.m, hash)
-	return nil
-}
-
-func (b *memBlobs) each(cb func(hash string, modTime time.Time) error) error {
-	b.mu.Lock()
-	snapshot := make(map[string]time.Time, len(b.m))
-	for hash, blob := range b.m {
-		snapshot[hash] = blob.modTime
-	}
-	b.mu.Unlock()
-	for hash, modTime := range snapshot {
-		if err := cb(hash, modTime); err != nil {
-			return err
-		}
-	}
+func (b *memBlobs) close() error {
 	return nil
 }
