@@ -61,7 +61,7 @@ Every mutation adds before it commits, and removes after:
 
 So a crash at any step leaves either the state before the operation, or the state after plus a **leaked** blob file or reference. A leak costs disk space only. No order of these steps can leave a record whose blob is missing.
 
-Two separate LevelDBs are involved, so this relies on write order across them. A process crash (`kill -9`) preserves that order, because earlier writes have already reached the OS. Only a power loss can reorder the two databases' writes. LevelDB writes here are not synced, matching the emulator's other stores.
+Two separate LevelDBs are involved, so this relies on write order across them. A process crash (`kill -9`) preserves that order, because earlier writes have already reached the OS. Only a power loss can reorder the two databases' writes. LevelDB writes here are not synced.
 
 ## Reads
 
