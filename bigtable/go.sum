@@ -10,8 +10,8 @@ cloud.google.com/go/bigtable v1.60.0 h1:HLaCZ+9i27KyNORWWfSUiY+6zkV+3YtykFfPPrpm
 cloud.google.com/go/bigtable v1.60.0/go.mod h1:RcUDdcFTmaUxes3xjZzsdC3AQBxKRqcfLjz86iFbFek=
 cloud.google.com/go/compute/metadata v0.10.0 h1:pyKMUQSwchgkIBBJGdILqQbs/BNJXqwSA7Ej6LAvvtY=
 cloud.google.com/go/compute/metadata v0.10.0/go.mod h1:rGFHRrIif570kSibjFTMbt6/4/tzgJWFGI/HVol4GIk=
-cloud.google.com/go/iam v1.15.1 h1:i6EXLKyIi0Sh72p+5+Fz0PfnzB63bkneVpaBCGrjlWs=
-cloud.google.com/go/iam v1.15.1/go.mod h1:nDJ/rfCzLKyBUY1AeiSQwOAJg/AN7zZ2QmNzRTcK2jM=
+cloud.google.com/go/iam v1.16.0 h1:by0ySF2gp+cmYR8EGwt/dxBzt8WMnWgP8oZ4ZEKLHKI=
+cloud.google.com/go/iam v1.16.0/go.mod h1:J47y4Qk9/tbI68iAb1ry5IVegV2v9Oe3/vPEILqI2fw=
 cloud.google.com/go/longrunning v1.5.0 h1:aGonu6LHQl38DyozLs2jxGieI4Ixk+7GTnmHVcHt8zA=
 cloud.google.com/go/longrunning v1.5.0/go.mod h1:vjM1U85ZQuTv8lJoUBSA44HLWvM6BBFeaSJYGFF1Q00=
 cloud.google.com/go/monitoring v1.32.1 h1:DzNqsbCCyMJ+Oq+McBHaR5qqqxCvdNCIgfJug/YM0Ys=
