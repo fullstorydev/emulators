@@ -3,7 +3,7 @@ module github.com/fullstorydev/emulators/examples
 go 1.26.0
 
 require (
-	cloud.google.com/go/bigtable v1.60.0
+	cloud.google.com/go/bigtable v1.60.1
 	github.com/fullstorydev/emulators/bigtable v1.0.0
 	github.com/fullstorydev/emulators/storage v1.0.0
 	google.golang.org/api v0.319.0
