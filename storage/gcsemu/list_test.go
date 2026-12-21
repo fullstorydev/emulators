@@ -45,20 +45,22 @@ func newTestBucket(t *testing.T, store Store) BucketHandle {
 }
 
 func TestList(t *testing.T) {
-	stores := map[string]func() Store{
-		"MemStoreList": func() Store { return NewMemStore() },
-		"MemStoreWalk": func() Store { return walkOnlyStore{NewMemStore()} },
+	stores := []struct {
+		name       string
+		newStore   func(t *testing.T) Store
+		wantStore2 bool
+	}{
+		{"MemStoreList", func(t *testing.T) Store { return NewMemStore() }, true},
+		{"MemStoreWalk", func(t *testing.T) Store { return walkOnlyStore{NewMemStore()} }, false},
+		{"DBStoreList", func(t *testing.T) Store { return newTestDBStore(t) }, true},
+		{"DBStoreWalk", func(t *testing.T) Store { return walkOnlyStore{newTestDBStore(t)} }, false},
 	}
-	for name, newStore := range stores {
-		t.Run(name, func(t *testing.T) {
-			if name == "MemStoreList" {
-				_, ok := newStore().(Store2)
-				assert.Assert(t, ok, "memstore should implement Store2")
-			} else {
-				_, ok := newStore().(Store2)
-				assert.Assert(t, !ok, "walkOnlyStore should not implement Store2")
-			}
-			testListObjects(t, newTestBucket(t, newStore()))
+	for _, tc := range stores {
+		t.Run(tc.name, func(t *testing.T) {
+			store := tc.newStore(t)
+			_, ok := store.(Store2)
+			assert.Equal(t, ok, tc.wantStore2)
+			testListObjects(t, newTestBucket(t, store))
 		})
 	}
 }
