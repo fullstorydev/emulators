@@ -3,7 +3,7 @@ module github.com/fullstorydev/emulators/bigtable
 go 1.26.0
 
 require (
-	cloud.google.com/go/bigtable v1.60.0
+	cloud.google.com/go/bigtable v1.60.1
 	cloud.google.com/go/iam v1.16.0
 	github.com/golang/protobuf v1.5.4
 	github.com/google/btree v1.1.3
