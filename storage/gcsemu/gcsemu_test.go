@@ -7,6 +7,7 @@ import (
 	"crypto/md5"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"strings"
@@ -40,6 +41,7 @@ var (
 		{"CopyMetadata", testCopyMetadata},
 		{"CopyConditionals", testCopyConditionals},
 		{"RangeRead", testRangeRead},
+		{"Checksums", testChecksums},
 	}
 )
 
@@ -777,6 +779,133 @@ func testRangeRead(t *testing.T, bh BucketHandle) {
 			assert.DeepEqual(t, expect, data)
 		})
 	}
+}
+
+// Tests that every object carries the CRC32C GCS calculates, however it was
+// written; that a write whose supplied CRC32C doesn't match is rejected; and
+// that reads carry the CRC32C the client verifies.
+func testChecksums(t *testing.T, bh BucketHandle) {
+	const prefix = "gcsemu-checksums/"
+	ctx := context.Background()
+	crcOf := func(s string) uint32 {
+		return crc32.Checksum([]byte(s), crc32.MakeTable(crc32.Castagnoli))
+	}
+	// put writes content to oh in chunks of chunkSize (0 for one request),
+	// sending crc as its CRC32C unless it is nil.
+	put := func(oh *storage.ObjectHandle, content string, chunkSize int, crc *uint32) (*storage.ObjectAttrs, error) {
+		w := oh.NewWriter(ctx)
+		w.ChunkSize = chunkSize
+		if crc != nil {
+			w.CRC32C, w.SendCRC32C = *crc, true
+		}
+		_, err := io.Copy(w, strings.NewReader(content))
+		if cerr := w.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			return nil, err
+		}
+		return w.Attrs(), nil
+	}
+	// mustNotExist deletes oh, if it's there, before a write that should fail.
+	mustNotExist := func(t *testing.T, oh *storage.ObjectHandle) {
+		err := oh.Delete(ctx)
+		assert.Assert(t, err == nil || errors.Is(err, storage.ErrObjectNotExist), "failed to delete %s", oh.ObjectName())
+	}
+	large := strings.Repeat(v2, googleapi.MinUploadChunkSize/len(v2)+100) // more than one chunk
+
+	for _, tc := range []struct {
+		name      string
+		content   string
+		chunkSize int
+		sendCRC   bool
+	}{
+		// One request without a checksum; the client checks the one returned.
+		{"SingleRequest", v1, 0, false},
+		// One request with the client's checksum in the object's metadata.
+		{"SingleRequestInChunk", v1, googleapi.MinUploadChunkSize, false},
+		{"SingleRequestSendCRC32C", v1, 0, true},
+		// Resumable, with the client's checksum in the last request's X-Goog-Hash.
+		{"Resumable", large, googleapi.MinUploadChunkSize, false},
+		// Resumable, with the user's checksum in the object's metadata.
+		{"ResumableSendCRC32C", large, googleapi.MinUploadChunkSize, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := crcOf(tc.content)
+			var send *uint32
+			if tc.sendCRC {
+				send = &want
+			}
+			oh := bh.Object(prefix + tc.name)
+			attrs, err := put(oh, tc.content, tc.chunkSize, send)
+			assert.NilError(t, err, "failed to write")
+			assert.Equal(t, want, attrs.CRC32C, "wrong CRC32C written")
+
+			attrs, err = oh.Attrs(ctx)
+			assert.NilError(t, err, "failed to get attrs")
+			assert.Equal(t, want, attrs.CRC32C, "wrong CRC32C in attrs")
+
+			// The reader verifies the object's CRC32C as it reads it.
+			r, err := oh.NewReader(ctx)
+			assert.NilError(t, err, "failed to create reader")
+			data, err := io.ReadAll(r)
+			assert.NilError(t, err, "failed to read")
+			assert.NilError(t, r.Close())
+			assert.Equal(t, tc.content, string(data), "content doesn't match")
+			assert.Equal(t, want, r.Attrs.CRC32C, "wrong CRC32C read")
+
+			if !tc.sendCRC {
+				return
+			}
+			// A write whose CRC32C doesn't match is rejected, and leaves no object.
+			bad := bh.Object(prefix + tc.name + "-mismatch")
+			mustNotExist(t, bad)
+			wrong := want + 1
+			_, err = put(bad, tc.content, tc.chunkSize, &wrong)
+			assert.Equal(t, http.StatusBadRequest, httpStatusCodeOf(err), "expected bad request: %v", err)
+			_, err = bad.Attrs(ctx)
+			assert.Check(t, errors.Is(err, storage.ErrObjectNotExist), "mismatched write left an object: %v", err)
+		})
+	}
+
+	t.Run("Compose", func(t *testing.T) {
+		srcs := []*storage.ObjectHandle{bh.Object(prefix + "src-0"), bh.Object(prefix + "src-1")}
+		for i, content := range []string{source1, source2} {
+			_, err := put(srcs[i], content, 0, nil)
+			assert.NilError(t, err, "failed to write source")
+		}
+		want := crcOf(source1 + source2)
+
+		attrs, err := bh.Object(prefix + "joined").ComposerFrom(srcs...).Run(ctx)
+		assert.NilError(t, err, "failed to compose")
+		assert.Equal(t, want, attrs.CRC32C, "wrong composed CRC32C")
+
+		// A compose whose CRC32C doesn't match is rejected, and leaves no object.
+		dst := bh.Object(prefix + "joined-checked")
+		mustNotExist(t, dst)
+		c := dst.ComposerFrom(srcs...)
+		c.CRC32C, c.SendCRC32C = want+1, true
+		_, err = c.Run(ctx)
+		assert.Equal(t, http.StatusBadRequest, httpStatusCodeOf(err), "expected bad request: %v", err)
+		_, err = dst.Attrs(ctx)
+		assert.Check(t, errors.Is(err, storage.ErrObjectNotExist), "mismatched compose left an object: %v", err)
+
+		c = dst.ComposerFrom(srcs...)
+		c.CRC32C, c.SendCRC32C = want, true
+		attrs, err = c.Run(ctx)
+		assert.NilError(t, err, "failed to compose with matching CRC32C")
+		assert.Equal(t, want, attrs.CRC32C, "wrong composed CRC32C")
+	})
+
+	t.Run("Copy", func(t *testing.T) {
+		src := bh.Object(prefix + "copy-src")
+		_, err := put(src, v2, 0, nil)
+		assert.NilError(t, err, "failed to write source")
+
+		attrs, err := bh.Object(prefix + "copy-dst").CopierFrom(src).Run(ctx)
+		assert.NilError(t, err, "failed to copy")
+		assert.Equal(t, crcOf(v2), attrs.CRC32C, "wrong copied CRC32C")
+	})
 }
 
 func write(w *storage.Writer, content string) error {

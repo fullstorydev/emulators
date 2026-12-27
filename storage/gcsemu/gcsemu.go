@@ -326,6 +326,11 @@ func (g *GcsEmu) handleGcsMediaRequest(baseUrl HttpBaseUrl, w http.ResponseWrite
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Expose-Headers", "Content-Type, Content-Length, Content-Encoding, Content-Range, Date, X-Goog-Generation, X-Goog-Metageneration, X-Goog-Stored-Content-Encoding")
 	w.Header().Set("Content-Disposition", obj.ContentDisposition)
+	if h := googHash(obj); h != "" {
+		// The stored object's hashes, even for a range or a transcoded read; clients check them only on whole reads
+		// of what's stored.
+		w.Header().Set("X-Goog-Hash", h)
+	}
 
 	if obj.ContentEncoding == "gzip" {
 		w.Header().Set("X-Goog-Stored-Content-Encoding", "gzip")
@@ -567,7 +572,7 @@ func (g *GcsEmu) handleGcsNewObject(ctx context.Context, baseUrl HttpBaseUrl, w 
 			Size:        uint64(len(contents)),
 		}
 
-		meta, err := g.finishUpload(ctx, baseUrl, obj, contents, bucket, conds)
+		meta, err := g.finishUpload(ctx, baseUrl, obj, contents, bucket, conds, r.Header)
 		if err != nil {
 			g.gapiError(w, httpStatusCodeOf(err), err.Error())
 			return
@@ -603,7 +608,7 @@ func (g *GcsEmu) handleGcsNewObject(ctx context.Context, baseUrl HttpBaseUrl, w 
 			return
 		}
 
-		meta, err := g.finishUpload(ctx, baseUrl, obj, contents, bucket, conds)
+		meta, err := g.finishUpload(ctx, baseUrl, obj, contents, bucket, conds, r.Header)
 		if err != nil {
 			g.gapiError(w, httpStatusCodeOf(err), err.Error())
 			return
@@ -684,7 +689,7 @@ func (g *GcsEmu) handleGcsNewObjectResume(ctx context.Context, baseUrl HttpBaseU
 	}
 
 	// Done
-	meta, err := g.finishUpload(ctx, baseUrl, &u.Object, u.data, u.Object.Bucket, u.Conds)
+	meta, err := g.finishUpload(ctx, baseUrl, &u.Object, u.data, u.Object.Bucket, u.Conds, r.Header)
 	if err != nil {
 		g.gapiError(w, httpStatusCodeOf(err), err.Error())
 		return
@@ -696,7 +701,8 @@ func (g *GcsEmu) handleGcsNewObjectResume(ctx context.Context, baseUrl HttpBaseU
 	g.jsonRespond(w, meta)
 }
 
-func (g *GcsEmu) finishUpload(ctx context.Context, baseUrl HttpBaseUrl, obj *storage.Object, contents []byte, bucket string, conds cloudstorage.Conditions) (*storage.Object, error) {
+// finishUpload stores an uploaded object. header holds the headers of the request that completed the upload.
+func (g *GcsEmu) finishUpload(ctx context.Context, baseUrl HttpBaseUrl, obj *storage.Object, contents []byte, bucket string, conds cloudstorage.Conditions, header http.Header) (*storage.Object, error) {
 	filename := obj.Name
 	bHash := md5.Sum(contents)
 	contentHash := bHash[:]
@@ -711,6 +717,14 @@ func (g *GcsEmu) finishUpload(ctx context.Context, baseUrl HttpBaseUrl, obj *sto
 		}
 	}
 	obj.Md5Hash = md5Hash
+
+	// The client may supply a CRC32C in the object's metadata, or in an X-Goog-Hash header with the request that
+	// completes the upload.
+	crc := crc32cOf(contents)
+	if err := checkCRC32C(crc, append(headerCRC32Cs(header), obj.Crc32c)...); err != nil {
+		return nil, err
+	}
+	obj.Crc32c = crc
 
 	err := g.locks.Run(ctx, lockName(bucket, filename), func(ctx context.Context) error {
 		// Find the existing file / meta.
@@ -863,6 +877,12 @@ func (g *GcsEmu) finishCompose(baseUrl HttpBaseUrl, bucket string, dst composeOb
 	}
 	// composite objects do not have an MD5 hash (https://cloud.google.com/storage/docs/composite-objects)
 	meta.Md5Hash = ""
+	// but do have a CRC32C, which the request may supply
+	crc := crc32cOf(data)
+	if err := checkCRC32C(crc, meta.Crc32c); err != nil {
+		return nil, err
+	}
+	meta.Crc32c = crc
 
 	dstMeta, err := g.store.GetMeta(baseUrl, bucket, dst.filename)
 	if err != nil {

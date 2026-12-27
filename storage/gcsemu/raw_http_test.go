@@ -5,8 +5,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/md5"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -16,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"cloud.google.com/go/storage"
 	api "google.golang.org/api/storage/v1"
 	"gotest.tools/v3/assert"
 )
@@ -23,9 +29,11 @@ import (
 func testRawHttp(t *testing.T, bh BucketHandle, httpClient *http.Client, url string) {
 	const name = "gscemu-test3.txt"
 	const name2 = "gscemu-test4.txt"
-	const delName = "gscemu-test-deletion.txt"    // used for successful deletion
-	const delName2 = "gscemu-test-deletion-2.txt" // used for not found deletion
-	const missingName = "gscemu-test-missing.txt" // used for not found HEAD
+	const delName = "gscemu-test-deletion.txt"     // used for successful deletion
+	const delName2 = "gscemu-test-deletion-2.txt"  // used for not found deletion
+	const missingName = "gscemu-test-missing.txt"  // used for not found HEAD
+	const hashedName = "gscemu-test-hashed.txt"    // used for a resumable upload with X-Goog-Hash
+	const badHashName = "gscemu-test-bad-hash.txt" // used for a resumable upload with a mismatched X-Goog-Hash
 
 	expectMetaGen := int64(1)
 	tcs := []struct {
@@ -47,6 +55,7 @@ func testRawHttp(t *testing.T, bh BucketHandle, httpClient *http.Client, url str
 				assert.NilError(t, err)
 				assert.Equal(t, http.StatusOK, rsp.StatusCode)
 				assert.Equal(t, v1, string(body))
+				assert.DeepEqual(t, contentHashes(v1), googHashes(rsp))
 			},
 		},
 		{
@@ -70,6 +79,7 @@ func testRawHttp(t *testing.T, bh BucketHandle, httpClient *http.Client, url str
 				assert.Equal(t, bh.Name, attrs.Bucket)
 				assert.Equal(t, uint64(len(v1)), attrs.Size)
 				assert.Equal(t, expectMetaGen, attrs.Metageneration)
+				assert.Equal(t, contentHashes(v1)["crc32c"], attrs.Crc32c)
 			},
 		},
 		{
@@ -177,6 +187,35 @@ func testRawHttp(t *testing.T, bh BucketHandle, httpClient *http.Client, url str
 				assert.Equal(t, bh.Name, attrs.Bucket)
 				assert.Equal(t, uint64(len(v2)), attrs.Size)
 				assert.Equal(t, int64(1), attrs.Metageneration)
+				assert.Equal(t, contentHashes(v2)["crc32c"], attrs.Crc32c)
+			},
+		},
+		{
+			name: "rawResumableUpload-XGoogHash",
+			makeRequest: func(t *testing.T) *http.Request {
+				return resumableUploadRequest(t, httpClient, url, bh.Name, hashedName, v2, "crc32c="+contentHashes(v2)["crc32c"])
+			},
+			checkResponse: func(t *testing.T, rsp *http.Response) {
+				body, err := io.ReadAll(rsp.Body)
+				assert.NilError(t, err)
+				assert.Assert(t, rsp.StatusCode == http.StatusOK || rsp.StatusCode == http.StatusCreated, rsp.Status)
+
+				var attrs api.Object
+				err = json.NewDecoder(bytes.NewReader(body)).Decode(&attrs)
+				assert.NilError(t, err)
+				assert.Equal(t, hashedName, attrs.Name)
+				assert.Equal(t, contentHashes(v2)["crc32c"], attrs.Crc32c)
+			},
+		},
+		{
+			name: "rawResumableUpload-XGoogHashMismatch",
+			makeRequest: func(t *testing.T) *http.Request {
+				return resumableUploadRequest(t, httpClient, url, bh.Name, badHashName, v2, "crc32c="+contentHashes(v1)["crc32c"])
+			},
+			checkResponse: func(t *testing.T, rsp *http.Response) {
+				assert.Equal(t, http.StatusBadRequest, rsp.StatusCode)
+				_, err := bh.Object(badHashName).Attrs(context.Background())
+				assert.Check(t, errors.Is(err, storage.ErrObjectNotExist), "mismatched upload left an object: %v", err)
 			},
 		},
 		{
@@ -193,6 +232,7 @@ func testRawHttp(t *testing.T, bh BucketHandle, httpClient *http.Client, url str
 				assert.NilError(t, err)
 				assert.Equal(t, http.StatusOK, rsp.StatusCode)
 				assert.Equal(t, v1, string(body))
+				assert.DeepEqual(t, contentHashes(v1), googHashes(rsp))
 			},
 		},
 		{
@@ -252,6 +292,7 @@ func testRawHttp(t *testing.T, bh BucketHandle, httpClient *http.Client, url str
 				assert.Equal(t, http.StatusOK, rsp.StatusCode)
 				assert.Equal(t, 0, len(body), "HEAD response must not have a body")
 				assert.Equal(t, int64(len(v1)), rsp.ContentLength)
+				assert.DeepEqual(t, contentHashes(v1), googHashes(rsp))
 			},
 		},
 	}
@@ -268,6 +309,10 @@ func testRawHttp(t *testing.T, bh BucketHandle, httpClient *http.Client, url str
 
 	// Make sure the object used for not found HEAD is not there.
 	_ = bh.Object(missingName).Delete(ctx)
+
+	// Make sure the objects for resumable uploads are not there.
+	_ = bh.Object(hashedName).Delete(ctx)
+	_ = bh.Object(badHashName).Delete(ctx)
 
 	// batch setup
 	// Create the object for successful deletion.
@@ -292,8 +337,8 @@ func testRawHttp(t *testing.T, bh BucketHandle, httpClient *http.Client, url str
 
 	// Test X-Goog-Stored-Content-Encoding header on gzip objects.
 	const gzipObjName = "gcsemu-raw-gzip.bin"
+	var compressed bytes.Buffer
 	{
-		var compressed bytes.Buffer
 		gw := gzip.NewWriter(&compressed)
 		_, err := gw.Write([]byte("hello world"))
 		assert.NilError(t, err)
@@ -358,6 +403,10 @@ func testRawHttp(t *testing.T, bh BucketHandle, httpClient *http.Client, url str
 
 			assert.Equal(t, tc.wantStoredCE, rsp.Header.Get("X-Goog-Stored-Content-Encoding"),
 				"X-Goog-Stored-Content-Encoding mismatch")
+			if tc.rangeHeader == "" {
+				// The hashes are of what's stored, even when the content is transcoded.
+				assert.DeepEqual(t, contentHashes(compressed.String()), googHashes(rsp))
+			}
 		})
 	}
 
@@ -432,4 +481,53 @@ func testRawHttp(t *testing.T, bh BucketHandle, httpClient *http.Client, url str
 			tc.checkResponse(t, rsp)
 		}
 	})
+}
+
+// contentHashes returns the hashes GCS reports for content, by type, base64-encoded.
+func contentHashes(content string) map[string]string {
+	var crc [4]byte
+	binary.BigEndian.PutUint32(crc[:], crc32.Checksum([]byte(content), crc32.MakeTable(crc32.Castagnoli)))
+	sum := md5.Sum([]byte(content))
+	return map[string]string{
+		"crc32c": base64.StdEncoding.EncodeToString(crc[:]),
+		"md5":    base64.StdEncoding.EncodeToString(sum[:]),
+	}
+}
+
+// googHashes returns the hashes in a response's X-Goog-Hash header, by type. GCS's JSON API sends them in one header,
+// like "crc32c=n03x6A==,md5=Ojk9c3dhfxgoKVVHYwFbHQ==", and its XML API in one header each.
+func googHashes(rsp *http.Response) map[string]string {
+	ret := map[string]string{}
+	for _, v := range rsp.Header.Values("X-Goog-Hash") {
+		for _, spec := range strings.Split(v, ",") {
+			if typ, hash, ok := strings.Cut(strings.TrimSpace(spec), "="); ok {
+				ret[typ] = hash
+			}
+		}
+	}
+	return ret
+}
+
+// resumableUploadRequest starts a resumable upload of name, and returns the request that completes it by sending all
+// of content with the given X-Goog-Hash header.
+func resumableUploadRequest(t *testing.T, httpClient *http.Client, url, bucket, name, content, googHash string) *http.Request {
+	meta, err := json.Marshal(api.Object{Name: name})
+	assert.NilError(t, err)
+	u := fmt.Sprintf("%s/upload/storage/v1/b/%s/o?uploadType=resumable", url, bucket)
+	t.Log(u)
+	req, err := http.NewRequest("POST", u, bytes.NewReader(meta))
+	assert.NilError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	rsp, err := httpClient.Do(req)
+	assert.NilError(t, err)
+	_ = rsp.Body.Close()
+	assert.Equal(t, http.StatusOK, rsp.StatusCode)
+	session := rsp.Header.Get("Location")
+	assert.Assert(t, session != "", "no resumable upload session")
+
+	req, err = http.NewRequest("PUT", session, strings.NewReader(content))
+	assert.NilError(t, err)
+	req.Header.Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(content)-1, len(content)))
+	req.Header.Set("X-Goog-Hash", googHash)
+	return req
 }
