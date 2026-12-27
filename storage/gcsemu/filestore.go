@@ -249,7 +249,12 @@ func (fs *filestore) Walk(ctx context.Context, bucket string, cb func(ctx contex
 		filename = strings.TrimPrefix(filename, string(os.PathSeparator))
 		if err != nil {
 			if os.IsNotExist(err) {
-				return err
+				if path == root {
+					return err // the bucket doesn't exist
+				}
+				// Deleted, by a request racing this walk, since its directory was read: skip it, as if it had been
+				// deleted first.
+				return nil
 			}
 			return fmt.Errorf("walk error at %s: %w", filename, err)
 		}

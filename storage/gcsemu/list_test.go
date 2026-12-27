@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"testing"
 
@@ -15,6 +16,28 @@ import (
 // walkOnlyStore hides any Store2 implementation, forcing listing to use Walk.
 type walkOnlyStore struct {
 	Store
+}
+
+// deletingStore deletes objects partway through its next walk, once it reaches the object named after, as a request
+// racing a listing might.
+type deletingStore struct {
+	Store
+	after   string
+	deletes []string
+}
+
+func (s *deletingStore) Walk(ctx context.Context, bucket string, cb func(ctx context.Context, filename string, fInfo os.FileInfo) error) error {
+	return s.Store.Walk(ctx, bucket, func(ctx context.Context, filename string, fInfo os.FileInfo) error {
+		if filename == s.after {
+			for _, name := range s.deletes {
+				if err := s.Store.Delete(bucket, name); err != nil {
+					return err
+				}
+			}
+			s.deletes = nil
+		}
+		return cb(ctx, filename, fInfo)
+	})
 }
 
 func newTestBucket(t *testing.T, store Store) BucketHandle {
@@ -121,4 +144,34 @@ func testListObjects(t *testing.T, bh BucketHandle) {
 		objs, prefixes := list(&storage.Query{Prefix: "zzz"}, 1000)
 		assert.Equal(t, len(objs)+len(prefixes), 0)
 	})
+}
+
+// Tests that listing a file store skips objects deleted while it walks the bucket, rather than failing as if the bucket
+// didn't exist.
+func TestFileStoreListDuringDelete(t *testing.T) {
+	ctx := context.Background()
+	fs := NewFileStore(t.TempDir())
+	// Deleting d/1 empties directory d, which the file store removes too.
+	store := &deletingStore{Store: fs, after: "a", deletes: []string{"b", "d/1"}}
+	bh := newTestBucket(t, store)
+	for _, n := range []string{"a", "b", "c", "d/1", "e"} {
+		assert.NilError(t, write(bh.Object(n).NewWriter(ctx), "contents of "+n))
+	}
+
+	var objs []string
+	it := bh.Objects(ctx, nil)
+	for {
+		a, err := it.Next()
+		if err == iterator.Done {
+			break
+		}
+		assert.NilError(t, err)
+		objs = append(objs, a.Name)
+	}
+	assert.DeepEqual(t, objs, []string{"a", "c", "e"})
+	assert.Equal(t, len(store.deletes), 0, "the walk never reached the object to delete after")
+
+	// A missing bucket is still an error.
+	err := fs.Walk(ctx, "missing-bucket", func(context.Context, string, os.FileInfo) error { return nil })
+	assert.Assert(t, os.IsNotExist(err), "walking a missing bucket: %v", err)
 }
